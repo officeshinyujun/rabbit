@@ -19,6 +19,10 @@ pub mod layout {
     pub const SIDEBAR_W: f32 = 240.0;
     /// Right panel (시안 / Diff / 터미널 / 에이전트).
     pub const AUX_W: f32 = 400.0;
+    /// The narrowest the centre column and the right panel get side by side;
+    /// with less room than both the panel covers the conversation.
+    pub const CENTRE_MIN_W: f32 = 360.0;
+    pub const AUX_MIN_W: f32 = 280.0;
     /// Centre lane: header, timeline, mode tabs and composer share this width
     /// and left edge, centred in the space between the side columns.
     pub const COLUMN_MAX: f32 = 720.0;

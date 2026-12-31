@@ -87,18 +87,21 @@ fn desktop(
 ) -> crate::action::Anchor {
     let p = theme::palette(ui.ctx());
     let side = Rect::from_min_size(full.min, vec2(layout::SIDEBAR_W, full.height()));
-    // The terminal can take the centre column too; the sidebar stays.
-    let wide = view.nav.right_open
-        && view.nav.right_tab == RightTab::Terminal
-        && view.nav.terminal_wide
-        && view.session().is_some();
+    // The panel narrows first. With no room for both it covers the
+    // conversation until closed; the sidebar stays.
+    let room = full.width() - layout::SIDEBAR_W;
+    let cramped = room < layout::CENTRE_MIN_W + layout::AUX_MIN_W;
+    // The terminal can take the centre column too.
+    let expanded = view.nav.right_tab == RightTab::Terminal && view.nav.terminal_wide;
+    let wide = view.nav.right_open && (cramped || expanded) && view.session().is_some();
     let aux_w = if wide {
-        full.width() - layout::SIDEBAR_W
-    } else if view.nav.right_open {
-        layout::AUX_W
+        room
+    } else if view.nav.right_open && !cramped {
+        layout::AUX_W.min(room - layout::CENTRE_MIN_W)
     } else {
         0.0
     };
+    states.right_panel.covering = cramped;
     let aux = Rect::from_min_max(pos2(full.right() - aux_w, full.top()), full.max);
     let centre = Rect::from_min_max(
         pos2(side.right(), full.top()),

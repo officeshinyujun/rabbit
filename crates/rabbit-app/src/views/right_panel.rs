@@ -41,6 +41,8 @@ pub struct RightPanelState {
     diff: diff::DiffCache,
     mockup_view: mockup::MockupCache,
     pub terminal: TerminalView,
+    /// The window has no room beside the conversation (the shell says).
+    pub covering: bool,
 }
 
 impl RightPanelState {
@@ -49,14 +51,14 @@ impl RightPanelState {
     }
 }
 
-/// `ui` is the 400-wide column (aux surface already painted by the shell), or
-/// that plus the centre column when the terminal is expanded.
+/// `ui` is the column of at most 400 (aux surface already painted by the shell),
+/// or that plus the centre column when expanded or covering it.
 pub fn show(ui: &mut Ui, view: &View, state: &mut RightPanelState, out: &mut Actions) {
     let Some(session) = view.session() else {
         return;
     };
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-    tabs(ui, view, session, &mut state.terminal, out);
+    tabs(ui, view, session, state.covering, &mut state.terminal, out);
     match view.nav.right_tab {
         RightTab::Mockup => mockup::show(ui, view, session, state, out),
         RightTab::Diff => diff::show(ui, view, session, state, out),
@@ -71,6 +73,7 @@ fn tabs(
     ui: &mut Ui,
     view: &View,
     session: &SessionSummary,
+    covering: bool,
     terminal: &mut TerminalView,
     out: &mut Actions,
 ) {
@@ -149,10 +152,10 @@ fn tabs(
     if icon_button(&mut corner, icons::X, "닫기", false, true).clicked() {
         out.push(Action::ToggleRightPanel);
     }
-    // Nothing to enlarge until a shell was opened.
+    // Nothing to enlarge until a shell was opened, or while covering.
     let wide = view.nav.terminal_wide;
     let shell = view.store.terminals.get(&session.project_id);
-    if view.nav.right_tab != RightTab::Terminal || (shell.is_none() && !wide) {
+    if covering || view.nav.right_tab != RightTab::Terminal || (shell.is_none() && !wide) {
         return;
     }
     let step = vec2(layout::ICON_BUTTON + space::XS, 0.0);

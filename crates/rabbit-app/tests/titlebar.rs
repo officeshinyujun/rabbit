@@ -222,6 +222,19 @@ fn a_dialog_leaves_the_row_a_title_bar() {
 }
 
 #[test]
+fn a_panel_with_no_room_beside_the_conversation_covers_it() {
+    let at = |width| window(fixtures::session(), Some(egui::vec2(width, 700.0)), 0.0);
+    // Side by side the panel gives way first, and nothing overlaps.
+    let h = at(900.0);
+    assert!(rect(&h, "보내기").right() < rect(&h, "시안").left());
+    let mut h = at(720.0);
+    assert!(h.query_by_label("보내기").is_none());
+    let close = rect(&h, "닫기").center();
+    click(&mut h, close, 1);
+    assert!(h.query_by_label("보내기").is_some());
+}
+
+#[test]
 fn a_narrow_window_has_a_40_row_beside_the_lights() {
     assert!(shell::layout_for(390.0) == rabbit_app::ui_state::Layout::Phone);
     let mut h = narrow(true);
