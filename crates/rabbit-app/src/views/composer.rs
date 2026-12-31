@@ -144,7 +144,8 @@ pub fn show(
     let mut anchor = Anchor::default();
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(space::XS, mode_gap(view.layout));
-        ui.add_space(space::XS);
+        // Text scrolling above is cut here, clear of the tabs.
+        ui.add_space(space::MD);
         mode_row(ui, view, session, state, out);
         above_input(ui, out);
         input_box(ui, view, session, state, &mut anchor, out);
@@ -386,6 +387,9 @@ fn input(ui: &mut Ui, view: &View, session: &SessionSummary, state: &mut Compose
     // 20 high lines, keeping egui's own layouter (and so its IME handling).
     ui.spacing_mut().extra_text_line_spacing = (style.line_height - row).max(0.0);
     ui.spacing_mut().interact_size.y = style.line_height;
+    // The edge fade shows up over the one line while a Korean syllable is
+    // composing and goes again after: the text blinks as you type.
+    ui.spacing_mut().scroll.fade.strength = 0.0;
     ScrollArea::vertical()
         .id_salt("rabbit.composer.scroll")
         .max_height(INPUT_MAX_H)
