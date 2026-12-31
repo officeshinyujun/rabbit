@@ -45,6 +45,7 @@ const MAX_PENDING: usize = 32;
 pub struct Site {
     pub token: Arc<str>,
     pub previews: PathBuf,
+    pub attachments: PathBuf,
     pub web: PathBuf,
     pub port: u16,
     pub remote: Arc<Remote>,
@@ -210,6 +211,10 @@ async fn answer(
         ("GET" | "HEAD", path) if path.starts_with("/mockups/") => {
             let allowed = site.caller(&head).is_some();
             http::preview(stream, &head, allowed, &site.previews, progress).await;
+        }
+        ("GET" | "HEAD", path) if path.starts_with("/attachments/") => {
+            let allowed = site.caller(&head).is_some();
+            http::attachment(stream, &head, allowed, &site.attachments, progress).await;
         }
         ("POST", "/pair") => http::pair(stream, &head, &site.remote, progress).await,
         ("GET" | "HEAD", _) => http::files(stream, &head, &site.web, progress).await,

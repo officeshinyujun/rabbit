@@ -20,13 +20,13 @@ use egui::{
 };
 use rabbit_protocol::{
     DesignPhase, ItemBody, ItemId, Mode, ModeApplication, SessionId, SessionStatus, SessionSummary,
-    SkillSupport, TimelineItem, TurnOutcome,
+    SkillSupport, TimelineItem, ToolStatus, TurnOutcome,
 };
 use ultima_egui::icons;
 use ultima_egui::tokens::TypeStyle;
 
 use super::cards::{self, CardsState};
-use super::{glyph, header::harness_name, surface, text};
+use super::{attachments, glyph, header::harness_name, surface, text};
 use crate::action::{Action, Actions};
 use crate::state::Timeline;
 use crate::theme::{self, icon, layout, space};
@@ -105,7 +105,11 @@ pub fn show(
         .iter()
         .filter(|i| i.parent.is_none())
         .collect();
-    let entries = entries(session, &top);
+    let opened = |item: &TimelineItem| {
+        ui.data(|d| d.get_temp::<bool>(group_id(item)))
+            .unwrap_or(false)
+    };
+    let entries = entries(view, session, &top, &opened);
     let mut heights: Vec<f32> = entries
         .iter()
         .map(|e| {
@@ -273,6 +277,12 @@ enum Kind<'a> {
     /// Agent text; `true` on the first of a turn (name and time above it).
     Reply(&'a TimelineItem, bool),
     Tool(&'a TimelineItem),
+    /// Over a finished run of tool rows and answers, which it folds away.
+    Group {
+        first: &'a TimelineItem,
+        label: String,
+        open: bool,
+    },
     /// A run of subagent calls: indices into the top-level items.
     Subagents(std::ops::Range<usize>),
     StageProblem,
@@ -288,20 +298,76 @@ struct Entry<'a> {
     kind: Kind<'a>,
 }
 
+fn group_id(first: &TimelineItem) -> Id {
+    Id::unique(("timeline-group-open", &first.id))
+}
+
+/// A row that folds: a tool call that is not a subagent's, or an answer.
+fn folds(item: &TimelineItem) -> bool {
+    match &item.body {
+        ItemBody::ToolCall { name, .. } => !is_subagent(name),
+        ItemBody::Question { answers, .. } => answers.is_some(),
+        _ => false,
+    }
+}
+
+/// "도구 5번 · 파일 1개 수정 · 1분 20초"
+fn group_label(view: &View, run: &[&TimelineItem]) -> String {
+    let mut files = std::collections::HashSet::new();
+    let (mut failed, mut end) = (0, 0);
+    for item in run {
+        let ItemBody::ToolCall {
+            name,
+            summary,
+            status,
+            ended_at,
+            ..
+        } = &item.body
+        else {
+            continue;
+        };
+        let edits = ["edit", "write", "multiedit", "notebookedit", "patch"];
+        match status {
+            ToolStatus::Succeeded if edits.contains(&name.to_ascii_lowercase().as_str()) => {
+                files.insert(summary.as_str());
+            }
+            ToolStatus::Failed | ToolStatus::Denied => failed += 1,
+            _ => {}
+        }
+        end = end.max(ended_at.unwrap_or(0));
+    }
+    let mut label = format!("도구 {}번", run.len());
+    if !files.is_empty() {
+        label += &format!(" · 파일 {}개 수정", files.len());
+    }
+    // A folded failure must not look like success.
+    if failed > 0 {
+        label += &format!(" · 실패 {failed}");
+    }
+    let start = run.first().map_or(0, |i| i.created_at);
+    if end >= start + 1000 {
+        label += &format!(" · {}", view.clock.elapsed(start, end));
+    }
+    label
+}
+
 fn entries<'a>(
+    view: &View,
     session: &'a SessionSummary,
     top: &[&'a TimelineItem],
+    opened: &dyn Fn(&TimelineItem) -> bool,
 ) -> Vec<Entry<'a>> {
     let mut entries: Vec<Entry<'a>> = Vec::with_capacity(top.len());
     // Inside an agent turn: its text, then the work that followed it.
     let mut in_turn = false;
     let mut push = |tag: u8, id: &str, kind: Kind<'a>| {
-        let tool = matches!(kind, Kind::Tool(_));
+        let row = |k: &Kind| matches!(k, Kind::Tool(_) | Kind::Group { .. } | Kind::Answered(_));
+        let tool = row(&kind);
         let work = tool || matches!(kind, Kind::Subagents(_) | Kind::Working);
         let gap = match entries.last() {
             None => 0.0,
             // Tool rows stack without space.
-            Some(prev) if tool && matches!(prev.kind, Kind::Tool(_)) => 0.0,
+            Some(prev) if tool && row(&prev.kind) => 0.0,
             Some(_) if work && in_turn => space::SM,
             Some(_) => space::MD,
         };
@@ -309,11 +375,43 @@ fn entries<'a>(
         let key = Id::unique(("timeline", &session.id, tag, id));
         entries.push(Entry { key, gap, kind });
     };
+    // Rows of a turn that ended fold.
+    let ended = top
+        .iter()
+        .rposition(|i| matches!(i.body, ItemBody::TurnEnded { .. }));
     let mut named_turn = None;
     let mut i = 0;
     while i < top.len() {
         let item = top[i];
         let id = item.id.0.as_str();
+        if folds(item) && ended.is_some_and(|end| end > i) {
+            let run: Vec<&TimelineItem> =
+                top[i..].iter().copied().take_while(|t| folds(t)).collect();
+            if run.len() > 1 {
+                let open = opened(item);
+                let label = group_label(view, &run);
+                push(
+                    1,
+                    id,
+                    Kind::Group {
+                        first: item,
+                        label,
+                        open,
+                    },
+                );
+                if open {
+                    for item in &run {
+                        let kind = match item.body {
+                            ItemBody::ToolCall { .. } => Kind::Tool(item),
+                            _ => Kind::Answered(item),
+                        };
+                        push(0, item.id.0.as_str(), kind);
+                    }
+                }
+                i += run.len();
+                continue;
+            }
+        }
         match &item.body {
             ItemBody::ToolCall { name, .. } if is_subagent(name) => {
                 let run = top[i..]
@@ -396,13 +494,25 @@ fn estimate(entry: &Entry, screen: ScreenLayout, width: f32) -> f32 {
         _ => 1.0,
     };
     match &entry.kind {
-        Kind::Marker(_) | Kind::Ended(_) | Kind::Answered(_) => 16.0,
-        Kind::Bubble(item) => 16.0 + 20.0 * lines(item, layout::BUBBLE_MAX_W.min(width)),
+        Kind::Marker(_) | Kind::Ended(_) => 16.0,
+        Kind::Bubble(item) => {
+            let max_w = match screen {
+                ScreenLayout::Desktop => layout::BUBBLE_MAX_W,
+                ScreenLayout::Phone => layout::PHONE_BUBBLE_MAX_W,
+            };
+            let images = match &item.body {
+                ItemBody::UserMessage { images, .. } => {
+                    attachments::strip_height(images.len(), max_w.min(width))
+                }
+                _ => 0.0,
+            };
+            images + 16.0 + 20.0 * lines(item, layout::BUBBLE_MAX_W.min(width))
+        }
         Kind::Reply(item, header) => {
             let head = if *header { 24.0 } else { 0.0 };
             head + 20.0 * lines(item, width)
         }
-        Kind::Tool(_) => match screen {
+        Kind::Tool(_) | Kind::Group { .. } | Kind::Answered(_) => match screen {
             ScreenLayout::Desktop => layout::TOOL_ROW_H,
             ScreenLayout::Phone => layout::PHONE_TOOL_ROW_H,
         },
@@ -429,7 +539,16 @@ impl Lane<'_, '_> {
         match &entry.kind {
             Kind::Marker(application) => mode_marker(ui, application),
             Kind::Ended(outcome) => ended(ui, outcome),
-            Kind::Answered(item) => answered(ui, item),
+            Kind::Answered(item) => answered(ui, view, item),
+            Kind::Group { first, label, open } => {
+                if tools::group_row(ui, view, label, *open) {
+                    ui.data_mut(|d| {
+                        d.insert_temp(group_id(first), !open);
+                        d.insert_temp(tools::toggled_id(), true);
+                    });
+                    ui.ctx().request_repaint();
+                }
+            }
             Kind::Bubble(item) => bubble(ui, view, item, self.out),
             Kind::Reply(item, header) => reply(ui, view, session, item, *header, self.out),
             Kind::Tool(item) => tool_rows(ui, view, &[item]),
@@ -505,7 +624,7 @@ fn ended(ui: &mut Ui, outcome: &TurnOutcome) {
 }
 
 /// A question already answered stays in the history as one line.
-fn answered(ui: &mut Ui, item: &TimelineItem) {
+fn answered(ui: &mut Ui, view: &View, item: &TimelineItem) {
     let ItemBody::Question {
         questions,
         answers: Some(answers),
@@ -520,11 +639,11 @@ fn answered(ui: &mut Ui, item: &TimelineItem) {
         .map(|(question, answer)| {
             let mut parts = answer.selected.clone();
             parts.extend(answer.text.clone());
-            format!("{} · {}", question.header, parts.join(", "))
+            format!("{} → {}", question.question, parts.join(", "))
         })
         .collect::<Vec<_>>()
         .join(" / ");
-    marker(ui, icons::MESSAGE_CIRCLE_QUESTION, said);
+    tools::answered_row(ui, view, &format!("물어봄 · {said}"));
 }
 
 fn body_style(view: &View) -> TypeStyle {
@@ -534,12 +653,14 @@ fn body_style(view: &View) -> TypeStyle {
     }
 }
 
-/// Right aligned, as wide as its text up to 560 (phone 300).
+/// Right aligned: the images, then the bubble, as wide as its text up to 560
+/// (phone 300). No bubble when there is nothing to put in it.
 fn bubble(ui: &mut Ui, view: &View, item: &TimelineItem, out: &mut Actions) {
     let ItemBody::UserMessage {
         text: body,
         skill,
         queued,
+        images,
     } = &item.body
     else {
         return;
@@ -551,6 +672,14 @@ fn bubble(ui: &mut Ui, view: &View, item: &TimelineItem, out: &mut Actions) {
     };
     let pad = Margin::symmetric(space::MD as i8, space::SM as i8);
     let inner_max = max_w.min(ui.available_width()) - 2.0 * space::MD;
+    if !images.is_empty() {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        attachments::strip(ui, images, max_w.min(ui.available_width()), out);
+        if body.is_empty() && skill.is_none() && !queued {
+            return;
+        }
+        ui.add_space(attachments::STRIP_GAP);
+    }
 
     let width_of = |ui: &Ui, mut job: LayoutJob| {
         job.wrap.max_width = inner_max;
@@ -599,12 +728,14 @@ fn bubble(ui: &mut Ui, view: &View, item: &TimelineItem, out: &mut Actions) {
         if let Some(line) = skill_line {
             caption(ui, icons::WAND_SPARKLES, line, theme::text::LABEL);
         }
-        let response = ui.add(
-            Label::new(job(body.as_str(), body_style(view), p.text))
-                .selectable(true)
-                .wrap(),
-        );
-        markdown::copy_menu(&response, body, out);
+        if !body.is_empty() {
+            let response = ui.add(
+                Label::new(job(body.as_str(), body_style(view), p.text))
+                    .selectable(true)
+                    .wrap(),
+            );
+            markdown::copy_menu(&response, body, out);
+        }
         if *queued {
             caption(ui, icons::CLOCK, "대기 중".into(), theme::text::META);
         }

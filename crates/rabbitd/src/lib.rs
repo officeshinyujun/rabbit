@@ -15,7 +15,8 @@
 //! 2. `<data dir>/address` holds `127.0.0.1:<port>` while a daemon runs, and
 //!    `<data dir>/token` the bearer token. Connect to `ws://<address>/` with
 //!    `Authorization: Bearer <token>`; mockup previews are `GET
-//!    http://<address><preview_url>` with the same header.
+//!    http://<address><preview_url>` with the same header, and so are the
+//!    images of a message (`/attachments/…`).
 //! 3. If there is no `address` file or the connection is refused, start the
 //!    `rabbitd` binary with no arguments, then retry until it answers. A second
 //!    daemon on the same data dir exits with status 1.
@@ -34,6 +35,7 @@
 //! `claude`).
 
 mod app;
+mod attachments;
 mod auth;
 mod design;
 mod diff;
@@ -150,6 +152,7 @@ impl Daemon {
         let site = server::Site {
             token,
             previews: config.data_dir.join("mockups"),
+            attachments: attachments::root(&config.data_dir),
             web: config.web_dir.clone(),
             port: addr.port(),
             remote: remote.clone(),

@@ -10,13 +10,16 @@
 //! | `views::header` | session title, harness · model · connection, design stage, panel toggle |
 //! | `views::timeline` | scrolling lane, grouping (tool rows, subagents), messages, markers |
 //! | `views::cards` | approval, question, mockup review, subagent group, stage problem cards |
-//! | `views::composer` | mode tabs + badge, skill chip, text input, model button, send / stop |
+//! | `views::composer` | mode tabs + badge, skill chip, attached images, text input, model button, send / stop |
+//! | `views::attachments` | how images look: composer thumbnails, sent ones, large view, drop overlay |
 //! | `views::pickers` | skill picker and model menu overlays |
 //! | `views::right_panel` | 시안 / Diff / 터미널 / 에이전트 tabs |
 //! | `views::settings` | 설정 page: harnesses, projects, modes, remote access |
 //!
 //! Shared (foundation, change only with care): [`theme`], [`state`], [`ui_state`],
 //! [`action`], [`keys`], [`net`], [`shell`], [`fixtures`], [`app`].
+//! [`attach`] takes images in and converts them; [`images`] fetches those the
+//! daemon serves.
 //! [`terminal`] holds the project shells (the store's part of the 터미널 tab).
 //!
 //! Every view has the same shape:
@@ -27,6 +30,7 @@
 
 pub mod action;
 pub mod app;
+pub mod attach;
 pub mod chrome;
 pub mod fixtures;
 pub mod fmt;

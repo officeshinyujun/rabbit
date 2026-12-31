@@ -262,6 +262,9 @@ pub struct Palette {
     pub added_bg: Color32,
     pub removed_bg: Color32,
     pub danger: Color32,
+    // The mode word in the composer.
+    pub tweak: Color32,
+    pub deck: Color32,
 }
 
 /// Palette of the theme `ctx` currently shows.
@@ -273,7 +276,18 @@ pub fn palette(ctx: &Context) -> Palette {
         Theme::Light => 0.7,
     };
     let tint = |bg| ultima_egui::fade(col(bg), opacity);
+    let dark = ultima_egui::theme(ctx) == Theme::Dark;
+    // No token has these two hues.
+    let pick = |on_dark, on_light| if dark { on_dark } else { on_light };
     Palette {
+        tweak: pick(
+            Color32::from_rgb(0x4e, 0xc9, 0xc0),
+            Color32::from_rgb(0x0b, 0x7a, 0x75),
+        ),
+        deck: pick(
+            Color32::from_rgb(0xc5, 0x8a, 0xf9),
+            Color32::from_rgb(0x8a, 0x3f, 0xc7),
+        ),
         canvas: col(c.bg_canvas),
         sidebar: col(c.bg_sidebar),
         aux: col(c.bg_surface_1),

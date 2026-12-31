@@ -1,5 +1,6 @@
 //! The little HTTP the daemon speaks beside the WebSocket: the web client's
-//! files, `POST /pair` and mockup previews. One request per connection.
+//! files, `POST /pair`, mockup previews and message images. One request per
+//! connection.
 
 use std::fs;
 use std::io::{self, Read};
@@ -12,6 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::attachments;
 use crate::remote::{PairError, Remote};
 
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -275,10 +277,33 @@ fn preview_file(previews: &Path, path: &str) -> Option<PathBuf> {
 
 /// A mockup image; the caller says whether the request may have it.
 pub async fn preview(
-    mut stream: TcpStream,
+    stream: TcpStream,
     head: &Head,
     allowed: bool,
     previews: &Path,
+    progress: &Progress,
+) {
+    let found = preview_file(previews, &head.path).map(|file| (file, "image/png"));
+    image(stream, head, allowed, found, progress).await;
+}
+
+/// An image of a message, under the same rule as a preview.
+pub async fn attachment(
+    stream: TcpStream,
+    head: &Head,
+    allowed: bool,
+    root: &Path,
+    progress: &Progress,
+) {
+    let found = attachments::file(root, &head.path);
+    image(stream, head, allowed, found, progress).await;
+}
+
+async fn image(
+    mut stream: TcpStream,
+    head: &Head,
+    allowed: bool,
+    found: Option<(PathBuf, &'static str)>,
     progress: &Progress,
 ) {
     if consume(&mut stream, head.len).await.is_none() {
@@ -287,8 +312,8 @@ pub async fn preview(
     let response = if !allowed {
         Response::empty("401 Unauthorized")
     } else {
-        preview_file(previews, &head.path)
-            .and_then(|file| Response::file("image/png", &file))
+        found
+            .and_then(|(file, content_type)| Response::file(content_type, &file))
             .unwrap_or_else(|| Response::empty("404 Not Found"))
     };
     write(stream, response, head.method != "HEAD", progress).await;

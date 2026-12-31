@@ -12,6 +12,7 @@ use rabbit_protocol::*;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Config;
+use crate::attachments;
 use crate::auth::random_hex;
 use crate::design::WorkTree;
 use crate::diff;
@@ -25,6 +26,8 @@ use crate::terminal::Terminals;
 const DEFAULT_PAGE: u32 = 200;
 const MAX_PAGE: u32 = 1000;
 pub const NEW_TITLE: &str = "새 세션";
+/// The title of a session whose first message has no words.
+const IMAGE_TITLE: &str = "이미지";
 
 pub enum Msg {
     Connect {
@@ -102,16 +105,41 @@ impl Handle {
         }
     }
 
-    pub async fn send(&self, text: &str) -> Result<(), String> {
+    /// `images` are media types and bytes.
+    pub async fn send(&self, text: &str, images: Vec<(&str, Vec<u8>)>) -> Result<(), String> {
+        let images = images.into_iter();
         match self {
-            Self::Claude(session) => session
-                .send_user_message(text)
-                .await
-                .map_err(|e| e.to_string()),
-            Self::OpenCode(session) => session
-                .send_user_message(text)
-                .await
-                .map_err(|e| e.to_string()),
+            Self::Claude(session) => {
+                let images: Vec<_> = images
+                    .map(|(mime, data)| rabbit_claude::Image {
+                        mime_type: mime.into(),
+                        data,
+                    })
+                    .collect();
+                session
+                    .send_user_message_with_images(text, &images)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+            Self::OpenCode(session) => {
+                let images: Vec<_> = images
+                    .map(|(mime, data)| rabbit_opencode::Image {
+                        mime_type: mime.into(),
+                        data,
+                    })
+                    .collect();
+                session
+                    .send_user_message_with_images(text, &images)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    pub fn takes_images(&self) -> bool {
+        match self {
+            Self::Claude(_) => true,
+            Self::OpenCode(session) => session.supports_images(),
         }
     }
 
@@ -171,6 +199,8 @@ pub struct Turn {
     pub number: TurnNumber,
     /// What goes to the harness.
     pub text: String,
+    /// `/attachments/…` paths that go with it.
+    pub images: Vec<String>,
     /// Delivery record, taken when the harness confirms the turn started.
     pub application: Option<ModeApplication>,
     /// The mode's instructions as read for this turn; never persisted.
@@ -557,11 +587,22 @@ impl App {
             Request::ListSkills { session_id } => self.find(&session_id).map(|i| Reply::Skills {
                 skills: self.skills(i),
             }),
+            Request::UploadImage {
+                session_id,
+                image_id,
+                format,
+                data,
+            } => self.find(&session_id).and_then(|_| {
+                let data_dir = &self.config.data_dir;
+                attachments::save(data_dir, &session_id, &image_id, format, &data.0)
+                    .map(|()| Reply::Ok)
+            }),
             Request::SendMessage {
                 session_id,
                 text,
                 skill,
-            } => self.send_message(&session_id, text, skill),
+                images,
+            } => self.send_message(&session_id, text, skill, &images),
             Request::RenameSession { session_id, title } => {
                 self.rename_session(&session_id, &title)
             }
@@ -587,7 +628,8 @@ impl App {
             Request::DecideDesign {
                 session_id,
                 decision,
-            } => self.decide_design(&session_id, decision),
+                images,
+            } => self.decide_design(&session_id, decision, &images),
         };
         // Whatever the request unblocked happens before its reply.
         self.pump_all().await;
@@ -911,6 +953,7 @@ impl App {
         // The daemon's own copies. Most sessions have none of them.
         let data = &self.config.data_dir;
         let _ = std::fs::remove_dir_all(data.join("mockups").join(&session.0));
+        let _ = std::fs::remove_dir_all(attachments::root(data).join(&session.0));
         let _ = std::fs::remove_file(data.join("opencode").join(format!("{}.md", session.0)));
         let _ = std::fs::remove_dir_all(self.diff_store(session));
         self.hub.emit(Event::SessionRemoved {
@@ -1118,6 +1161,7 @@ impl App {
         session: &SessionId,
         text: String,
         skill: Option<String>,
+        images: &[String],
     ) -> Result<Reply, ProtocolError> {
         let i = self.find(session)?;
         self.trusted_project(&self.sessions[i].row.summary.project_id)?;
@@ -1126,9 +1170,10 @@ impl App {
         if harness != HarnessKind::OpenCode || self.opencode.is_some() {
             self.harness_ready(harness)?;
         }
-        if text.trim().is_empty() && skill.is_none() {
+        if text.trim().is_empty() && skill.is_none() && images.is_empty() {
             return Err(fail(ErrorCode::BadRequest, "empty message"));
         }
+        let images = attachments::resolve(&self.config.data_dir, session, images)?;
         let chip = match skill {
             None => None,
             Some(id) => {
@@ -1150,13 +1195,21 @@ impl App {
             let line = text.lines().find(|l| !l.trim().is_empty());
             if let Some(line) = line {
                 state.row.summary.title = line.trim().chars().take(40).collect();
+            } else if !images.is_empty() {
+                state.row.summary.title = IMAGE_TITLE.into();
             }
         }
-        let item_id = self.queue_message(i, text, chip);
+        let item_id = self.queue_message(i, text, chip, images);
         Ok(Reply::MessageAccepted { item_id })
     }
 
-    pub fn queue_message(&mut self, i: usize, text: String, skill: Option<SkillChip>) -> ItemId {
+    pub fn queue_message(
+        &mut self,
+        i: usize,
+        text: String,
+        skill: Option<SkillChip>,
+        images: Vec<String>,
+    ) -> ItemId {
         let item = new_item(
             None,
             None,
@@ -1164,6 +1217,7 @@ impl App {
                 text,
                 skill,
                 queued: true,
+                images,
             },
         );
         self.sessions[i].queue.push_back(item.clone());

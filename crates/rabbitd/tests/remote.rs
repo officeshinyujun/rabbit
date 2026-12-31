@@ -198,9 +198,12 @@ async fn closed(socket: &mut common::Socket) {
 
 async fn preview_status(daemon: &Daemon, token: &str) -> u16 {
     let headers = format!("Authorization: Bearer {token}\r\n");
-    http(daemon, proxied("GET", "/mockups/0a/1b.png", &headers, ""))
-        .await
-        .0
+    let mockup = proxied("GET", "/mockups/0a/1b.png", &headers, "");
+    let status = http(daemon, mockup).await.0;
+    // Message images are under the same rule.
+    let image = proxied("GET", "/attachments/0a/1b.png", &headers, "");
+    assert_eq!(http(daemon, image).await.0, status);
+    status
 }
 
 #[tokio::test]
@@ -609,6 +612,7 @@ async fn serves_the_web_bundle() {
     assert_eq!(http(&daemon, put).await.0, 405);
     // A preview still needs a token.
     assert_eq!(http(&daemon, get("/mockups/0a/1b.png")).await.0, 401);
+    assert_eq!(http(&daemon, get("/attachments/0a/1b.png")).await.0, 401);
     // Rebuilt as `web/build.sh` does it, under a running daemon.
     fs::remove_dir_all(&web).unwrap();
     fs::create_dir_all(&web).unwrap();

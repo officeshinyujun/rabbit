@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -557,13 +559,23 @@ impl Session {
     /// waits for the process. If it stops reading, it is killed and
     /// [`Event::Exited`] follows.
     pub async fn send_user_message(&self, text: &str) -> Result<(), Error> {
+        self.send_user_message_with_images(text, &[]).await
+    }
+
+    /// [`Self::send_user_message`] with images, which go ahead of the text.
+    /// With images the text may be empty.
+    pub async fn send_user_message_with_images(
+        &self,
+        text: &str,
+        images: &[Image],
+    ) -> Result<(), Error> {
         if self.shared().closing.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
         self.shared().busy.store(true, Ordering::SeqCst);
         self.shared().write(&json!({
             "type": "user",
-            "message": {"role": "user", "content": text},
+            "message": {"role": "user", "content": content(text, images)},
             "parent_tool_use_id": null,
             "session_id": "",
         }))
@@ -1028,6 +1040,34 @@ impl Reader {
         );
         self.emit(Event::PermissionRequest(request));
     }
+}
+
+/// An image of a user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// e.g. `image/png`.
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
+/// A plain string without images, as the CLI has always had it.
+fn content(text: &str, images: &[Image]) -> Value {
+    if images.is_empty() {
+        return json!(text);
+    }
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|image| {
+            let data = STANDARD.encode(&image.data);
+            let source = json!({"type": "base64", "media_type": image.mime_type, "data": data});
+            json!({"type": "image", "source": source})
+        })
+        .collect();
+    // The API refuses a blank text block.
+    if !text.trim().is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    Value::Array(blocks)
 }
 
 #[cfg(test)]

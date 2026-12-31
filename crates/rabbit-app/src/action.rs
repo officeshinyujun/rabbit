@@ -24,6 +24,8 @@ pub enum Action {
     /// Float a picker above the composer (see [`Anchor`]).
     OpenPicker(Picker),
     ClosePicker,
+    /// Show a sent image large (its daemon path), or close it.
+    ViewImage(Option<String>),
     /// Pick a mockup of the round under review (review card and 시안 tab).
     PickMockup(MockupPick),
     /// From the skill picker: put this `Skill::id` on the composer as a chip.

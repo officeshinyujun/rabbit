@@ -1,9 +1,12 @@
-//! Mockup preview images. `Mockup::preview_url` is a server-relative path on the
-//! daemon: it is fetched over HTTP with the socket's token, decoded off the UI
-//! thread and cached as a texture per egui context. Previews get a new random
-//! name whenever they change, so a loaded one never goes stale.
+//! Images the daemon serves: mockup previews and message attachments.
+//! `Mockup::preview_url` and `UserMessage::images` are server-relative paths:
+//! each is fetched over HTTP with the socket's token, decoded off the UI thread
+//! and cached as a texture per egui context. A path never changes what it
+//! names (previews get a new one whenever they change), so a loaded one never
+//! goes stale.
 //!
-//! Views only need [`paint`] (the review card, the 시안 tab).
+//! Views only need [`paint`] (the review card, the 시안 tab, an image shown
+//! large) and [`paint_thumbnail`] (sent images).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,8 +20,12 @@ use ultima_egui::icons;
 use crate::net::Endpoint;
 use crate::theme::{self, icon, space};
 
-/// Longest texture side; larger previews are scaled down.
-const MAX_SIDE: u32 = 1440;
+/// Longest texture side; larger images are scaled down. An attachment is never
+/// longer (`attach::MAX_SIDE`), and egui takes 2048.
+const MAX_SIDE: u32 = crate::attach::MAX_SIDE;
+/// A sent image's thumbnail (112 × 84, for a 3× screen): the full texture
+/// drawn that small would shimmer.
+const THUMB: [u32; 2] = [336, 252];
 /// The daemon never serves more.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -34,6 +41,8 @@ pub enum Preview {
 struct Cache {
     source: Option<Endpoint>,
     previews: HashMap<String, Preview>,
+    /// Of attachments, beside their preview.
+    thumbs: HashMap<String, TextureHandle>,
 }
 
 #[derive(Clone, Default)]
@@ -67,11 +76,33 @@ pub fn set_source(ctx: &Context, endpoint: &Endpoint) {
 
 /// Put an image in the cache without fetching (fixtures).
 pub fn insert(ctx: &Context, url: &str, image: ColorImage) {
-    let texture = ctx.load_texture(url, image, TextureOptions::LINEAR);
-    Images::of(ctx)
-        .lock()
-        .previews
-        .insert(url.to_owned(), Preview::Ready(texture));
+    let thumb = is_attachment(url).then(|| {
+        let [w, h] = image.size.map(|v| v as u32);
+        let rgba = image.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied());
+        let full = image::RgbaImage::from_raw(w, h, rgba.collect());
+        thumbnail_of(&image::DynamicImage::ImageRgba8(full.unwrap_or_default()))
+    });
+    store(ctx, &Images::of(ctx), url, image, thumb);
+}
+
+fn is_attachment(url: &str) -> bool {
+    url.starts_with("/attachments/")
+}
+
+fn thumbnail_of(image: &image::DynamicImage) -> ColorImage {
+    let [w, h] = THUMB;
+    let filter = image::imageops::FilterType::Triangle;
+    crate::attach::color_image(&image.resize_to_fill(w, h, filter))
+}
+
+fn store(ctx: &Context, images: &Images, url: &str, full: ColorImage, thumb: Option<ColorImage>) {
+    let full = ctx.load_texture(url, full, TextureOptions::LINEAR);
+    let thumb = thumb.map(|t| ctx.load_texture(format!("{url}#thumb"), t, TextureOptions::LINEAR));
+    let mut cache = images.lock();
+    if let Some(thumb) = thumb {
+        cache.thumbs.insert(url.to_owned(), thumb);
+    }
+    cache.previews.insert(url.to_owned(), Preview::Ready(full));
 }
 
 /// The preview's state; the first call for a `url` starts the fetch.
@@ -95,6 +126,50 @@ pub fn preview(ctx: &Context, url: &str) -> Preview {
 /// Forget a failed preview so the next [`preview`] fetches it again.
 pub fn retry(ctx: &Context, url: &str) {
     Images::of(ctx).lock().previews.remove(url);
+}
+
+/// Fill `rect` with the image's centre (its thumbnail, once loaded) on a
+/// surface-3 ground: a spinner while loading, a broken mark after a failure.
+pub fn paint_thumbnail(ui: &mut Ui, rect: Rect, radius: f32, url: &str) -> Preview {
+    let p = theme::palette(ui.ctx());
+    let corner = CornerRadius::same(radius as u8);
+    let state = preview(ui.ctx(), url);
+    ui.painter().rect_filled(rect, corner, p.raised);
+    if !ui.is_rect_visible(rect) {
+        return state;
+    }
+    match &state {
+        Preview::Ready(full) => {
+            let thumb = Images::of(ui.ctx()).lock().thumbs.get(url).cloned();
+            let texture = thumb.as_ref().unwrap_or(full);
+            let [w, h] = texture.size().map(|v| v.max(1) as f32);
+            let ratio = (w / h) / (rect.width() / rect.height());
+            let cut = vec2(1.0 - (1.0 / ratio).min(1.0), 1.0 - ratio.min(1.0)) / 2.0;
+            Image::new((texture.id(), rect.size()))
+                .uv(Rect::from_min_max(cut.to_pos2(), pos2(1.0, 1.0) - cut))
+                .corner_radius(corner)
+                .paint_at(ui, rect);
+        }
+        Preview::Loading => spin(ui, rect.center()),
+        Preview::Failed(_) => {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                icons::IMAGE_OFF,
+                theme::icon_font(icon::COMPONENT),
+                p.icon_muted,
+            );
+        }
+    }
+    state
+}
+
+pub(crate) fn spin(ui: &Ui, center: egui::Pos2) {
+    let p = theme::palette(ui.ctx());
+    let time = ui.input(|i| i.time);
+    let track = p.icon_muted.gamma_multiply(0.3);
+    ultima_egui::paint_spinner(ui.painter(), center, 7.0, 1.5, track, p.icon, time);
+    ui.ctx().request_repaint();
 }
 
 /// Draw the preview into `rect` on a surface-3 ground. Landscape images fill
@@ -129,12 +204,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, radius: f32, url: &str) -> Preview {
                 .corner_radius(corner)
                 .paint_at(ui, target);
         }
-        Preview::Loading => {
-            let time = ui.input(|i| i.time);
-            let track = p.icon_muted.gamma_multiply(0.3);
-            ultima_egui::paint_spinner(ui.painter(), rect.center(), 7.0, 1.5, track, p.icon, time);
-            ui.ctx().request_repaint();
-        }
+        Preview::Loading => spin(ui, rect.center()),
         Preview::Failed(_) => {
             let painter = ui.painter();
             painter.text(
@@ -176,11 +246,16 @@ fn fetch(ctx: Context, images: Images, source: Endpoint, url: String) {
     let repaint = ctx.clone();
     let key = url.clone();
     let done = move |bytes: Result<Vec<u8>, String>| {
-        let preview = match bytes.and_then(|bytes| decode(&bytes)) {
-            Ok(image) => Preview::Ready(ctx.load_texture(&key, image, TextureOptions::LINEAR)),
-            Err(error) => Preview::Failed(error),
-        };
-        images.lock().previews.insert(key, preview);
+        match bytes.and_then(|bytes| decode(&bytes)) {
+            Ok(image) => {
+                let thumb = is_attachment(&key).then(|| thumbnail_of(&image));
+                let full = crate::attach::color_image(&image);
+                store(&ctx, &images, &key, full, thumb);
+            }
+            Err(error) => {
+                images.lock().previews.insert(key, Preview::Failed(error));
+            }
+        }
         repaint.request_repaint();
     };
     match http_url(&source.url, &url) {
@@ -246,15 +321,12 @@ fn download(
     });
 }
 
-fn decode(bytes: &[u8]) -> Result<ColorImage, String> {
-    let mut image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?;
+fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
     if image.width().max(image.height()) > MAX_SIDE {
         image = image.thumbnail(MAX_SIDE, MAX_SIDE);
     }
-    let rgba = image.to_rgba8();
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Ok(image)
 }
 
 /// Flat rectangles for [`crate::fixtures`]' stand-in previews.
@@ -329,6 +401,24 @@ mod tests {
         };
         assert_eq!(texture.size(), [3, 2]);
         drop(daemon);
+    }
+
+    #[test]
+    fn decodes_png_and_jpeg_and_crops_attachment_thumbnails() {
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(40, 10)
+                .write_to(&mut bytes, format)
+                .unwrap();
+            let image = decode(bytes.get_ref()).unwrap();
+            assert_eq!((image.width(), image.height()), (40, 10), "{format:?}");
+        }
+
+        let ctx = Context::default();
+        let url = "/attachments/s/a.png";
+        insert(&ctx, url, ColorImage::filled([1000, 200], Color32::RED));
+        let thumb = Images::of(&ctx).lock().thumbs[url].size();
+        assert_eq!(thumb, THUMB.map(|v| v as usize));
     }
 
     #[test]

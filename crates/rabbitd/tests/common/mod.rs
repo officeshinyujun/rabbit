@@ -236,6 +236,7 @@ impl Client {
         self.request(Request::DecideDesign {
             session_id,
             decision,
+            images: Vec::new(),
         })
         .await
     }
@@ -252,11 +253,37 @@ impl Client {
         }
     }
 
+    pub async fn upload(
+        &mut self,
+        session: &SessionId,
+        image_id: &str,
+        format: ImageFormat,
+        data: &[u8],
+    ) -> Result<Reply, ProtocolError> {
+        self.request(Request::UploadImage {
+            session_id: session.clone(),
+            image_id: image_id.into(),
+            format,
+            data: TerminalBytes(data.to_vec()),
+        })
+        .await
+    }
+
     pub async fn send_message(&mut self, session: &SessionId, text: &str) -> ItemId {
+        self.send_images(session, text, &[]).await
+    }
+
+    pub async fn send_images(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[&str],
+    ) -> ItemId {
         let request = Request::SendMessage {
             session_id: session.clone(),
             text: text.into(),
             skill: None,
+            images: images.iter().map(|id| (*id).to_owned()).collect(),
         };
         match self.request(request).await.unwrap() {
             Reply::MessageAccepted { item_id } => item_id,

@@ -116,8 +116,9 @@ fn all_item_bodies() -> Vec<ItemBody> {
                 support: SkillSupport::Native,
             }),
             queued: true,
+            images: Vec::new(),
         },
-        ItemBody::UserMessage { text: "hi".into(), skill: None, queued: false },
+        ItemBody::UserMessage { text: "hi".into(), skill: None, queued: false, images: vec!["/attachments/s1/a.png".into()] },
         ItemBody::AssistantText { text: "바꿨다".into(), streaming: true },
         tool(ToolStatus::AwaitingApproval { prompt_id: "pr1".into() }),
         tool(ToolStatus::Running),
@@ -158,7 +159,8 @@ fn client_messages_roundtrip() {
         Request::GetTimeline { session_id: "s1".into(), before: Some("i9".into()), limit: Some(200) },
         Request::GetTimeline { session_id: "s1".into(), before: None, limit: None },
         Request::ListSkills { session_id: "s1".into() },
-        Request::SendMessage { session_id: "s1".into(), text: "합죽선".into(), skill: Some("des".into()) },
+        Request::SendMessage { session_id: "s1".into(), text: "합죽선".into(), skill: Some("des".into()), images: vec!["0a".repeat(16)] },
+        Request::UploadImage { session_id: "s1".into(), image_id: "0a".repeat(16), format: ImageFormat::Jpeg, data: TerminalBytes(vec![0xff, 0xd8]) },
         Request::SetMode { session_id: "s1".into(), mode: Mode::Deck },
         Request::ResolveApproval { session_id: "s1".into(), prompt_id: "pr1".into(), decision: Decision::Allow },
         Request::ResolveApproval {
@@ -179,10 +181,11 @@ fn client_messages_roundtrip() {
         Request::SetEffort { session_id: "s1".into(), effort: None },
         Request::GetDiff { session_id: "s1".into() },
         Request::GetFileDiff { session_id: "s1".into(), path: "src/a.rs".into() },
-        Request::DecideDesign { session_id: "s1".into(), decision: DesignDecision::Approve { mockup: "/mockups/s1/v2.png".into(), chosen: Some("/mockups/s1/v1.png".into()) } },
+        Request::DecideDesign { session_id: "s1".into(), decision: DesignDecision::Approve { mockup: "/mockups/s1/v2.png".into(), chosen: Some("/mockups/s1/v1.png".into()) }, images: Vec::new() },
         Request::DecideDesign {
             session_id: "s1".into(),
             decision: DesignDecision::RequestChanges { feedback: "더 촘촘하게".into() },
+            images: Vec::new(),
         },
     ];
     let skips = [
@@ -197,6 +200,7 @@ fn client_messages_roundtrip() {
         .chain(skips.into_iter().map(|reason| Request::DecideDesign {
             session_id: "s1".into(),
             decision: DesignDecision::Skip { reason },
+            images: Vec::new(),
         }))
         .collect();
     for (i, request) in requests.into_iter().enumerate() {

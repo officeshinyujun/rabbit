@@ -76,7 +76,13 @@ pub use types::*;
 use serde::{Deserialize, Serialize};
 
 /// See the crate docs, "Versioning".
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
+
+/// Images one message may carry.
+pub const MAX_IMAGES: usize = 6;
+/// One image as uploaded. Base64 of it fits the socket's 4 MiB frame; the
+/// client scales and recompresses to get under it.
+pub const MAX_IMAGE_BYTES: usize = 2_500_000;
 
 /// Position in the daemon-wide event stream.
 pub type Seq = u64;
@@ -190,12 +196,25 @@ pub enum Request {
     },
     /// Skills visible to this session's harness, modes excluded.
     ListSkills { session_id: SessionId },
-    /// Queued if a turn is running or a prompt is open.
+    /// Keep an image for a message of this session. `image_id` is made by the
+    /// client (32 lowercase hex), so the message that names it can follow on
+    /// the same socket without waiting for the reply.
+    UploadImage {
+        session_id: SessionId,
+        image_id: String,
+        format: ImageFormat,
+        data: TerminalBytes,
+    },
+    /// Queued if a turn is running or a prompt is open. `text` may be empty
+    /// when there are images.
     SendMessage {
         session_id: SessionId,
         text: String,
         /// `Skill::id`; one per message.
         skill: Option<String>,
+        /// `image_id`s uploaded before, at most [`MAX_IMAGES`].
+        #[serde(default)]
+        images: Vec<String>,
     },
     /// The first line of `title`, trimmed, at most 80 characters; an empty one
     /// is refused.
@@ -238,6 +257,9 @@ pub enum Request {
     DecideDesign {
         session_id: SessionId,
         decision: DesignDecision,
+        /// As in `SendMessage`; goes with a change request's feedback.
+        #[serde(default)]
+        images: Vec<String>,
     },
     /// Start a login shell in the folder of a trusted project and attach to it.
     TerminalOpen {

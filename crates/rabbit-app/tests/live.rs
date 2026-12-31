@@ -477,7 +477,7 @@ fn the_whole_flow_with_real_claude() {
     let seen = finish_turn(&mut h, before, true);
     let reply = last_reply(&h);
     let s = session(&h);
-    let tweak_ok = s.mode.badge == ModeBadge::Applied && has(&h, "적용됨 · Tab으로 전환");
+    let tweak_ok = s.mode.badge == ModeBadge::Applied && has(&h, "tweak");
     report(
         "new session defaults to tweak and shows applied",
         tweak_ok && reply.contains("[TWEAK]"),

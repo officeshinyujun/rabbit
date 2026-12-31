@@ -192,6 +192,7 @@ impl RabbitApp {
             nav.selected = None;
             nav.phone_in_session = false;
             nav.picker = None;
+            nav.viewer = None;
         }
         for outcome in outcomes {
             match outcome {
@@ -393,6 +394,7 @@ impl RabbitApp {
                 nav.selected = Some(id);
                 nav.phone_in_session = true;
                 nav.picker = None;
+                nav.viewer = None;
             }
             Action::Back => nav.phone_in_session = false,
             Action::ShowSettings(tab) => {
@@ -413,6 +415,10 @@ impl RabbitApp {
             }
             Action::OpenPicker(picker) => nav.picker = Some(picker),
             Action::ClosePicker => nav.picker = None,
+            Action::ViewImage(url) => {
+                nav.viewer = url;
+                ctx.request_repaint();
+            }
             Action::AttachSkill(id) => self.ui.views.composer.attach_skill(id),
             Action::LoadOlder { session, before } => self.send(Request::GetTimeline {
                 session_id: session,
@@ -471,6 +477,7 @@ impl eframe::App for RabbitApp {
             folder_focused: ctx.memory(|m| m.has_focus(add_project::path_id())),
             rename_focused: ctx.memory(|m| m.has_focus(sidebar::rename_id())),
             terminal_focused: ctx.memory(|m| m.has_focus(right_panel::terminal_id())),
+            viewer_open: self.ui.nav.viewer.is_some(),
         };
         self.intents.extend(self.keys.filter(raw, cx));
     }

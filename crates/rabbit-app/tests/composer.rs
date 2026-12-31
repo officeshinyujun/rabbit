@@ -2,6 +2,10 @@
 //! `composer::show`, `pickers::show`, and the picker actions applied as the
 //! app applies them. Everything the views ask for is recorded.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use egui::{Event, ImeEvent, Key, Modifiers, RawInput, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -14,7 +18,7 @@ use rabbit_app::ui_state::{Layout, Picker, UiState, View};
 use rabbit_app::views::{composer, pickers};
 use rabbit_protocol::{
     Availability, DesignDecision, DesignPhase, Effort, EffortApplication, EffortReport,
-    HarnessKind, Mode, Request, SessionId, SessionStatus, SessionSummary,
+    HarnessKind, ImageFormat, Mode, Request, SessionId, SessionStatus, SessionSummary,
 };
 
 struct Bench {
@@ -156,6 +160,7 @@ fn message(text: &str, skill: Option<&str>) -> Request {
         session_id: pay(),
         text: text.into(),
         skill: skill.map(Into::into),
+        images: Vec::new(),
     }
 }
 
@@ -286,23 +291,17 @@ fn a_slash_word_without_a_skill_is_a_message() {
 }
 
 #[test]
-fn skill_button_keeps_the_typed_text() {
+fn the_mode_word_switches_on_click() {
     let mut h = bench();
-    write(&mut h, "fix it");
-    click(&mut h, "스킬");
-    assert_eq!(h.state().ui.nav.picker, Some(Picker::Skill));
-    click(&mut h, "/code-review");
-    assert_eq!(
-        h.state().ui.views.composer.skill.as_deref(),
-        Some("code-review")
-    );
-    assert_eq!(h.state().draft(), "fix it");
-    assert_eq!(h.state().ui.nav.picker, None);
-    assert!(focused(&h));
-
-    click(&mut h, "스킬");
-    click(&mut h, "스킬");
-    assert_eq!(h.state().ui.nav.picker, None, "the button toggles");
+    click(&mut h, "deck");
+    let requests = h.state().requests();
+    assert!(matches!(
+        requests[..],
+        [Request::SetMode {
+            mode: Mode::Tweak,
+            ..
+        }]
+    ));
 }
 
 #[test]
@@ -374,6 +373,7 @@ fn text_during_mockup_review_asks_for_changes() {
         decision: DesignDecision::RequestChanges {
             feedback: "bigger".into(),
         },
+        images: Vec::new(),
     };
     assert_eq!(h.state().requests(), [&changes]);
 }
@@ -388,6 +388,239 @@ fn each_session_keeps_its_own_draft() {
     h.state_mut().ui.nav.selected = Some(pay());
     h.run_steps(2);
     assert_eq!(h.state().draft(), "for payments");
+}
+
+// ---------------------------------------------------------------------------
+// Images
+
+/// ⌘V of an image as the integration delivers it (egui-winit, no text on the
+/// clipboard).
+fn paste_image(width: usize, height: usize) -> Event {
+    let pixels = egui::ColorImage::filled([width, height], egui::Color32::from_rgb(9, 8, 7));
+    Event::PasteImage(Arc::new(pixels))
+}
+
+/// Converting runs on a thread.
+fn converted(h: &mut Harness<Bench>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        h.run_steps(2);
+        if !h.state().ui.views.composer.converting() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "still converting");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn attached(h: &Harness<Bench>) -> usize {
+    h.state().ui.views.composer.images.len()
+}
+
+fn toasts<'a>(h: &'a Harness<Bench>) -> Vec<&'a str> {
+    h.state()
+        .log
+        .iter()
+        .filter_map(|a| match a {
+            Action::Toast(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The uploads of `requests`: their ids and the images' sizes, checked to be
+/// what the protocol asks for.
+fn uploads(requests: &[&Request]) -> Vec<(String, (u32, u32))> {
+    requests
+        .iter()
+        .filter_map(|r| match r {
+            Request::UploadImage {
+                session_id,
+                image_id,
+                format,
+                data,
+            } => {
+                assert_eq!(session_id, &pay());
+                assert_eq!(*format, ImageFormat::Png);
+                assert_eq!(image_id.len(), 32);
+                assert!(image_id.bytes().all(|c| b"0123456789abcdef".contains(&c)));
+                let image = image::load_from_memory(&data.0).unwrap();
+                Some((image_id.clone(), (image.width(), image.height())))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn sent_images<'a>(requests: &[&'a Request]) -> (&'a str, &'a [String]) {
+    match requests.last() {
+        Some(Request::SendMessage { text, images, .. }) => (text, images),
+        other => panic!("the message goes last: {other:?}"),
+    }
+}
+
+#[test]
+fn an_image_alone_can_be_sent_and_the_uploads_go_first() {
+    let mut h = bench();
+    // Nothing to send yet.
+    click(&mut h, "보내기");
+    assert!(h.state().requests().is_empty());
+
+    send(&mut h, vec![paste_image(3, 2)]);
+    send(&mut h, vec![paste_image(5, 4)]);
+    converted(&mut h);
+    assert_eq!(attached(&h), 2);
+    click(&mut h, "보내기");
+
+    let requests = h.state().requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(matches!(requests[0], Request::UploadImage { .. }));
+    assert!(matches!(requests[1], Request::UploadImage { .. }));
+    let uploaded = uploads(&requests);
+    assert_eq!([uploaded[0].1, uploaded[1].1], [(3, 2), (5, 4)]);
+    assert_ne!(uploaded[0].0, uploaded[1].0);
+    let (text, images) = sent_images(&requests);
+    assert_eq!(text, "");
+    assert_eq!(images, [uploaded[0].0.clone(), uploaded[1].0.clone()]);
+    assert_eq!(attached(&h), 0);
+}
+
+#[test]
+fn enter_waits_until_every_image_is_converted() {
+    let mut h = bench();
+    write(&mut h, "look");
+    let waiting = composer::Slot {
+        key: u64::MAX,
+        image: None,
+    };
+    h.state_mut().ui.views.composer.images.push(waiting);
+    press(&mut h, Key::Enter);
+    assert!(h.state().requests().is_empty());
+    assert_eq!(h.state().draft(), "look");
+}
+
+#[test]
+fn the_cross_takes_one_image_out() {
+    let mut h = bench();
+    send(&mut h, vec![paste_image(3, 2), paste_image(5, 4)]);
+    converted(&mut h);
+    click(&mut h, "이미지 1 빼기");
+    assert_eq!(attached(&h), 1);
+    write(&mut h, "이거");
+    press(&mut h, Key::Enter);
+    let requests = h.state().requests();
+    let uploaded = uploads(&requests);
+    assert_eq!(uploaded.len(), 1);
+    assert_eq!(uploaded[0].1, (5, 4));
+    assert_eq!(
+        sent_images(&requests),
+        ("이거", &[uploaded[0].0.clone()][..])
+    );
+}
+
+#[test]
+fn each_session_keeps_its_own_images() {
+    let mut h = bench();
+    send(&mut h, vec![paste_image(3, 2)]);
+    // Left before the conversion is taken in: it still lands on its session.
+    let other = SessionId::from("s-onb");
+    h.state_mut().ui.nav.selected = Some(other.clone());
+    h.run_steps(2);
+    assert_eq!(attached(&h), 0);
+    std::thread::sleep(Duration::from_millis(500));
+    h.run_steps(2);
+    assert_eq!(attached(&h), 0);
+    h.state_mut().ui.nav.selected = Some(pay());
+    h.run_steps(2);
+    converted(&mut h);
+    assert_eq!(attached(&h), 1);
+    assert!(h.state().ui.views.composer.images[0].image.is_some());
+}
+
+#[test]
+fn no_more_than_six_and_unreadable_files_are_told() {
+    let mut h = bench();
+    h.input_mut()
+        .dropped_files
+        .push(file("notes.pdf", b"%PDF-1.7"));
+    h.run_steps(2);
+    converted(&mut h);
+    assert_eq!(attached(&h), 0);
+    assert_eq!(
+        toasts(&h),
+        ["PNG · JPEG · GIF · WebP만 첨부할 수 있어요 · notes.pdf"]
+    );
+
+    h.state_mut().log.clear();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    for n in 0..8 {
+        let dropped = file(&format!("{n}.png"), png.get_ref());
+        h.input_mut().dropped_files.push(dropped);
+    }
+    h.run_steps(2);
+    converted(&mut h);
+    assert_eq!(attached(&h), 6);
+    assert_eq!(toasts(&h), ["이미지는 한 번에 6장까지 첨부할 수 있어요"]);
+}
+
+#[test]
+fn a_paste_into_the_shell_is_not_attached() {
+    let mut h = bench();
+    let terminal = rabbit_app::views::right_panel::terminal_id();
+    h.ctx.memory_mut(|m| m.request_focus(terminal));
+    h.input_mut().events.push(paste_image(3, 2));
+    h.step();
+    assert_eq!(attached(&h), 0);
+}
+
+#[test]
+fn a_change_request_takes_images_along() {
+    let mut h = bench();
+    let session = &mut h.state_mut().store.sessions;
+    let session = session.iter_mut().find(|s| s.id == pay()).unwrap();
+    session.design.phase = DesignPhase::AwaitingApproval;
+    h.run_steps(2);
+    send(&mut h, vec![paste_image(3, 2)]);
+    converted(&mut h);
+    write(&mut h, "bigger");
+    press(&mut h, Key::Enter);
+    let requests = h.state().requests();
+    let ids: Vec<_> = uploads(&requests).into_iter().map(|u| u.0).collect();
+    assert_eq!(ids.len(), 1);
+    let changes = Request::DecideDesign {
+        session_id: pay(),
+        decision: DesignDecision::RequestChanges {
+            feedback: "bigger".into(),
+        },
+        images: ids,
+    };
+    assert_eq!(requests.last(), Some(&&changes));
+}
+
+#[derive(Debug)]
+struct Dropped {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.bytes.clone())
+    }
+}
+
+fn file(name: &str, bytes: &[u8]) -> egui::DroppedFileHandle {
+    Arc::new(Dropped {
+        path: name.into(),
+        bytes: bytes.to_vec(),
+    })
 }
 
 /// Change the fixture's session ("s-pay", running turn 2, model "opus").

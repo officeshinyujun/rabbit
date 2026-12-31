@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 use crate::app::{
     App, Handle, HarnessEvent, Msg, Proc, Prompt, PromptKind, Turn, fail, log_store, new_item, now,
 };
+use crate::attachments;
 use crate::auth::random_hex;
 use crate::design::{self, GATE_TOOL};
 use crate::diff;
@@ -94,11 +95,13 @@ impl App {
             text,
             skill,
             queued,
+            images,
         } = &mut item.body
         else {
             return;
         };
         *queued = false;
+        let images = images.clone();
         let mut message = match skill {
             Some(skill) => format!("/{} {text}", skill.id),
             None => text.clone(),
@@ -114,7 +117,9 @@ impl App {
         if !notices.is_empty() {
             let notice = notices.join("\n");
             // A slash command has to stay first.
-            message = if message.starts_with('/') {
+            message = if message.is_empty() {
+                notice
+            } else if message.starts_with('/') {
                 format!("{message}\n\n{notice}")
             } else {
                 format!("{notice}\n\n{message}")
@@ -124,6 +129,7 @@ impl App {
         state.active = Some(Turn {
             number,
             text: message,
+            images,
             application: Some(application),
             mode_text: mode.body,
             started: false,
@@ -352,7 +358,17 @@ impl App {
             return;
         };
         let reused = turn.reused;
-        if let Err(error) = proc.handle.send(&turn.text).await {
+        // Neither is the process's fault: the turn fails and it stays.
+        let images = if !turn.images.is_empty() && !proc.handle.takes_images() {
+            Err("이 OpenCode는 이미지를 받지 않습니다".to_owned())
+        } else {
+            attachments::load(&self.config.data_dir, &turn.images)
+        };
+        let images = match images {
+            Ok(images) => images,
+            Err(message) => return self.finish_turn(i, TurnOutcome::Failed { message }),
+        };
+        if let Err(error) = proc.handle.send(&turn.text, images).await {
             self.sessions[i].proc = None;
             if reused {
                 // It died while idle: nothing was delivered, so start another.
@@ -455,6 +471,7 @@ impl App {
         state.active = Some(Turn {
             number,
             text: String::new(),
+            images: Vec::new(),
             application: None,
             mode_text: String::new(),
             started: true,

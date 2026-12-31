@@ -1,5 +1,5 @@
-//! Mode tabs + composer (spec §6, phone §10). The only roomy area. Owner:
-//! composer author.
+//! Composer (spec §6, phone §10): the input box with its toolbar, where the
+//! mode is a coloured word. The only roomy area. Owner: composer author.
 //!
 //! Keys: Enter / Tab never reach the text input; they arrive as
 //! `view.keys` ([`crate::keys`]) and must be applied *after* the input is
@@ -7,24 +7,29 @@
 //! composer has focus. Never `request_focus` while it already has focus
 //! (egui 0.37 breaks the Korean composition).
 //!
-//! No attach button: `Request::SendMessage` carries text and a skill only.
+//! Images arrive from the image button, ⌘V and drag and drop ([`crate::attach`])
+//! and belong to a session like the draft does. Sending uploads them first and
+//! then names them in the message.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, Rect, Response, Role,
-    ScrollArea, Sense, TextEdit, Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
+    ScrollArea, Sense, TextEdit, TextureOptions, Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 use rabbit_protocol::{
-    DesignDecision, DesignPhase, Mode, ModeBadge, ModeFailure, Request, SessionId, SessionStatus,
-    SessionSummary,
+    DesignDecision, DesignPhase, MAX_IMAGES, Mode, ModeBadge, ModeFailure, Request, SessionId,
+    SessionStatus, SessionSummary, TerminalBytes,
 };
 use ultima_egui::icons;
 use ultima_egui::tokens::shadow;
 
 use super::logo::{self, Provider};
-use super::{glyph, model, pickers, surface, text};
+use super::{add_project, attachments, glyph, model, pickers, right_panel, sidebar, surface, text};
 use crate::action::{Action, Actions, Anchor};
+use crate::attach::{self, Arrival, Inbox, Source};
 use crate::keys::KeyIntent;
 use crate::theme::{self, icon, layout, space};
 use crate::ui_state::{Layout as ScreenLayout, Picker, View};
@@ -38,27 +43,36 @@ pub fn input_id() -> Id {
 const INPUT_MAX_H: f32 = 200.0;
 /// Skill chip height: 16 line + 4 above and below.
 const CHIP_H: f32 = 24.0;
-/// Phone mode segments (spec §10): 44 high, fixed widths.
-const PHONE_SEGMENT_W: [f32; 2] = [72.0, 64.0];
-
-/// Height of the mode tabs and the gap under them: what sits between the top of
-/// the composer and the top of its input box (the skill picker floats above it).
-pub fn mode_row_above(layout: ScreenLayout) -> f32 {
-    segment_height(layout) + mode_gap(layout)
+/// An image of the next message, in the order it was attached.
+#[derive(Debug)]
+pub struct Slot {
+    /// Names the slot while its image is converted.
+    pub key: u64,
+    /// `None` until converted.
+    pub image: Option<Attachment>,
 }
 
-fn segment_height(layout: ScreenLayout) -> f32 {
-    match layout {
-        ScreenLayout::Desktop => layout::SEGMENT_H,
-        ScreenLayout::Phone => layout::TOUCH_ICON,
+/// A converted image, waiting to be sent.
+pub struct Attachment {
+    /// The `image_id` it is uploaded under.
+    pub id: String,
+    pub format: rabbit_protocol::ImageFormat,
+    pub data: Vec<u8>,
+    pub thumb: egui::TextureHandle,
+}
+
+impl std::fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Attachment({}, {} bytes)", self.id, self.data.len())
     }
 }
 
-fn mode_gap(layout: ScreenLayout) -> f32 {
-    match layout {
-        ScreenLayout::Desktop => space::SM,
-        ScreenLayout::Phone => space::SM,
-    }
+/// What a session has not sent yet, while another one is open.
+#[derive(Debug, Default)]
+struct Unsent {
+    draft: String,
+    skill: Option<String>,
+    images: Vec<Slot>,
 }
 
 #[derive(Debug, Default)]
@@ -66,16 +80,21 @@ pub struct ComposerState {
     pub draft: String,
     /// `Skill::id` attached to the next message.
     pub skill: Option<String>,
+    /// Images of the next message.
+    pub images: Vec<Slot>,
     /// Focus the input on the next frame (only if it has no focus).
     pub refocus: bool,
-    /// Session `draft` and `skill` belong to.
+    /// Session `draft`, `skill` and `images` belong to.
     owner: Option<SessionId>,
     /// Unsent input of the other sessions.
-    parked: HashMap<SessionId, (String, Option<String>)>,
+    parked: HashMap<SessionId, Unsent>,
+    /// Converted images and the file dialog's choices.
+    inbox: Inbox,
+    next_key: u64,
+    /// The file dialog is open.
+    picking: Arc<AtomicBool>,
     /// The picker seen open last frame.
     open: Option<Picker>,
-    /// Skill picker opened from the button: stays open whatever is typed.
-    manual: bool,
     /// Skill picker closed by the user while `/query` is still typed.
     dismissed: bool,
 }
@@ -95,7 +114,6 @@ impl ComposerState {
         }
         self.skill = Some(id);
         self.refocus = true;
-        self.manual = false;
     }
 
     /// Each session keeps its own unsent input.
@@ -104,10 +122,103 @@ impl ComposerState {
             return;
         }
         if let Some(previous) = self.owner.replace(session.clone()) {
-            let unsent = (std::mem::take(&mut self.draft), self.skill.take());
+            let unsent = Unsent {
+                draft: std::mem::take(&mut self.draft),
+                skill: self.skill.take(),
+                images: std::mem::take(&mut self.images),
+            };
             self.parked.insert(previous, unsent);
-            (self.draft, self.skill) = self.parked.remove(session).unwrap_or_default();
-            (self.open, self.manual, self.dismissed) = (None, false, false);
+            let next = self.parked.remove(session).unwrap_or_default();
+            (self.draft, self.skill, self.images) = (next.draft, next.skill, next.images);
+            (self.open, self.dismissed) = (None, false);
+        }
+    }
+
+    /// An image of this session is still being converted.
+    pub fn converting(&self) -> bool {
+        self.images.iter().any(|s| s.image.is_none())
+    }
+
+    /// Take images in for `session`, up to what one message carries.
+    pub fn attach(
+        &mut self,
+        ctx: &egui::Context,
+        session: &SessionId,
+        mut sources: Vec<Source>,
+        out: &mut Actions,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let slots = if self.owner.as_ref() == Some(session) {
+            &mut self.images
+        } else {
+            &mut self.parked.entry(session.clone()).or_default().images
+        };
+        let room = MAX_IMAGES.saturating_sub(slots.len());
+        if sources.len() > room {
+            sources.truncate(room);
+            out.push(Action::Toast(format!(
+                "이미지는 한 번에 {MAX_IMAGES}장까지 첨부할 수 있어요"
+            )));
+        }
+        let jobs: Vec<_> = sources
+            .into_iter()
+            .map(|source| {
+                self.next_key += 1;
+                slots.push(Slot {
+                    key: self.next_key,
+                    image: None,
+                });
+                (self.next_key, source)
+            })
+            .collect();
+        attach::convert(ctx, &self.inbox, jobs);
+    }
+
+    /// What arrived since the last frame.
+    fn receive(&mut self, ctx: &egui::Context, out: &mut Actions) {
+        for arrival in self.inbox.take() {
+            match arrival {
+                Arrival::Picked { session, sources } => self.attach(ctx, &session, sources, out),
+                Arrival::Done { key, result } => self.converted(ctx, key, result, out),
+            }
+        }
+    }
+
+    fn converted(
+        &mut self,
+        ctx: &egui::Context,
+        key: u64,
+        result: Result<attach::Prepared, String>,
+        out: &mut Actions,
+    ) {
+        let parked = self.parked.values_mut().map(|u| &mut u.images);
+        // Not found: removed while it was converted.
+        let Some((slots, at)) = std::iter::once(&mut self.images)
+            .chain(parked)
+            .find_map(|slots| {
+                let at = slots.iter().position(|s| s.key == key)?;
+                Some((slots, at))
+            })
+        else {
+            return;
+        };
+        match result {
+            Ok(prepared) => {
+                let id = attach::new_image_id();
+                let thumb = ctx.load_texture(&id, prepared.thumb, TextureOptions::LINEAR);
+                slots[at].image = Some(Attachment {
+                    id,
+                    format: prepared.format,
+                    data: prepared.data,
+                    thumb,
+                });
+            }
+            Err(why) => {
+                slots.remove(at);
+                out.push(Action::Toast(why));
+            }
         }
     }
 
@@ -119,7 +230,6 @@ impl ComposerState {
         {
             self.refocus = true;
             if was == Picker::Skill {
-                self.manual = false;
                 self.dismissed = self.skill_query().is_some();
             }
         }
@@ -140,13 +250,15 @@ pub fn show(
         return Anchor::default();
     };
     state.adopt(&session.id);
+    state.receive(ui.ctx(), out);
+    let offered = offered(ui);
+    state.attach(ui.ctx(), &session.id, offered, out);
     state.watch_picker(view.nav.picker);
     let mut anchor = Anchor::default();
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(space::XS, mode_gap(view.layout));
-        // Text scrolling above is cut here, clear of the tabs.
+        ui.spacing_mut().item_spacing = vec2(space::XS, space::SM);
+        // Text scrolling above is cut here, clear of the input.
         ui.add_space(space::MD);
-        mode_row(ui, view, session, state, out);
         above_input(ui, out);
         input_box(ui, view, session, state, &mut anchor, out);
     });
@@ -172,6 +284,32 @@ pub fn show(
     anchor
 }
 
+/// Images pasted or dropped this frame. A paste into another text field or the
+/// shell is not ours.
+fn offered(ui: &Ui) -> Vec<Source> {
+    let elsewhere = ui.memory(|m| {
+        [
+            right_panel::terminal_id(),
+            sidebar::rename_id(),
+            add_project::path_id(),
+        ]
+        .into_iter()
+        .any(|id| m.has_focus(id))
+    });
+    let mut sources = attach::take_pasted();
+    ui.input(|i| {
+        sources.extend(i.events.iter().filter_map(|e| match e {
+            egui::Event::PasteImage(pixels) => Some(Source::Pixels(pixels.clone())),
+            _ => None,
+        }));
+        if elsewhere {
+            sources.clear();
+        }
+        sources.extend(i.raw.dropped_files.iter().cloned().map(Source::Dropped));
+    });
+    sources
+}
+
 /// Open and close the skill picker as `/query` is typed.
 fn follow_slash(
     view: &View,
@@ -187,7 +325,7 @@ fn follow_slash(
     let wanted = query.is_some() && !pickers::matching(view, &session.id, query).is_empty();
     match view.nav.picker {
         None if wanted && !state.dismissed => out.push(Action::OpenPicker(Picker::Skill)),
-        Some(Picker::Skill) if !wanted && !state.manual && state.open.is_some() => {
+        Some(Picker::Skill) if !wanted && state.open.is_some() => {
             // Closed by typing, not by the user: it may reopen.
             state.open = None;
             out.push(Action::ClosePicker);
@@ -207,7 +345,8 @@ fn set_mode(session: &SessionSummary, mode: Mode, out: &mut Actions) {
 /// keep the text in the input then.
 fn sendable(view: &View, session: &SessionSummary, state: &ComposerState) -> bool {
     view.can_act()
-        && !state.draft.trim().is_empty()
+        && (!state.draft.trim().is_empty() || !state.images.is_empty())
+        && !state.converting()
         && !matches!(session.status, SessionStatus::Error { .. })
         && !matches!(session.mode.badge, ModeBadge::Failed { .. })
 }
@@ -218,104 +357,40 @@ fn submit(view: &View, session: &SessionSummary, state: &mut ComposerState, out:
     }
     let text = state.draft.trim_end().to_owned();
     let session_id = session.id.clone();
+    // The uploads go first, on the same socket: the message can name them
+    // without waiting.
+    let mut images = Vec::new();
+    for slot in std::mem::take(&mut state.images) {
+        let Some(image) = slot.image else {
+            continue;
+        };
+        out.request(Request::UploadImage {
+            session_id: session_id.clone(),
+            image_id: image.id.clone(),
+            format: image.format,
+            data: TerminalBytes(image.data),
+        });
+        images.push(image.id);
+    }
     // While mockups wait for a verdict, plain text asks for changes.
     if session.design.phase == DesignPhase::AwaitingApproval && state.skill.is_none() {
         out.request(Request::DecideDesign {
             session_id,
             decision: DesignDecision::RequestChanges { feedback: text },
+            images,
         });
     } else {
         out.request(Request::SendMessage {
             session_id,
             text,
             skill: state.skill.take(),
+            images,
         });
     }
     state.draft.clear();
     if view.nav.picker.is_some() {
         out.push(Action::ClosePicker);
     }
-}
-
-fn mode_row(
-    ui: &mut Ui,
-    view: &View,
-    session: &SessionSummary,
-    state: &mut ComposerState,
-    out: &mut Actions,
-) {
-    let p = theme::palette(ui.ctx());
-    let height = segment_height(view.layout);
-    let phone = view.layout == ScreenLayout::Phone;
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), height),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = space::XS;
-            let tabs = [(Mode::Tweak, "tweak"), (Mode::Deck, "deck")];
-            for ((mode, label), phone_w) in tabs.into_iter().zip(PHONE_SEGMENT_W) {
-                let selected = session.mode.selected == mode;
-                let min_w = if phone { phone_w } else { 0.0 };
-                if segment(ui, label, selected, view.can_act(), vec2(min_w, height)).clicked() {
-                    state.refocus = !phone;
-                    if !selected {
-                        set_mode(session, mode, out);
-                    }
-                }
-            }
-            ui.add_space(space::SM);
-            let (badge, glyph_char) = match &session.mode.badge {
-                ModeBadge::Applied => ("적용됨", icons::CHECK),
-                ModeBadge::AppliedAccumulated => ("적용됨 · 누적", icons::CHECK),
-                ModeBadge::Pending => ("대기 · 다음 턴부터", icons::CLOCK),
-                ModeBadge::Partial => ("부분 적용", icons::CIRCLE_ALERT),
-                ModeBadge::Failed { .. } => ("적용 실패", icons::CIRCLE_X),
-            };
-            let mark = glyph(ui, glyph_char, icon::MD, p.icon_muted);
-            let hint = if phone {
-                badge.to_owned()
-            } else {
-                format!("{badge} · Tab으로 전환")
-            };
-            let label = text(ui, hint, theme::text::META, p.text_faint);
-            if let ModeBadge::Failed { reason } = &session.mode.badge {
-                let why = match reason {
-                    ModeFailure::SourceMissing { path } => format!("스킬 파일이 없어요: {path}"),
-                    ModeFailure::HarnessRestartFailed { message } => message.clone(),
-                };
-                mark.union(label).on_hover_text(why);
-            }
-        },
-    );
-}
-
-/// One mode tab: 13 Medium, pad [0,16]; selected = surface-3 + Shadow/100.
-fn segment(ui: &mut Ui, label: &str, selected: bool, enabled: bool, min: egui::Vec2) -> Response {
-    let p = theme::palette(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        theme::font(theme::text::BODY_STRONG),
-        Color32::PLACEHOLDER,
-    );
-    let size = vec2((galley.size().x + 2.0 * space::LG).max(min.x), min.y);
-    let (rect, response) = ui.allocate_exact_size(size, clickable(enabled));
-    response.widget_info(|| WidgetInfo::selected(Role::Button, enabled, selected, label));
-    let radius = CornerRadius::same(theme::radius::CONTROL as u8);
-    let hovered = enabled && response.hovered();
-    if selected {
-        ultima_egui::paint_shadow(ui.painter(), rect, radius, shadow::S100);
-        ui.painter().rect_filled(rect, radius, p.raised);
-    } else if hovered {
-        ui.painter().rect_filled(rect, radius, p.hover);
-    }
-    let color = if selected || hovered {
-        p.text
-    } else {
-        p.text_muted
-    };
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-    pointer(response, enabled)
 }
 
 fn input_box(
@@ -360,6 +435,10 @@ fn input_box(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = space::SM;
+                    if let Some(key) = attachments::tray(ui, phone, &state.images) {
+                        state.images.retain(|s| s.key != key);
+                        state.refocus = !phone;
+                    }
                     if let Some(skill) = state.skill.clone() {
                         chip(ui, view, session, &skill, state);
                     }
@@ -494,9 +573,11 @@ fn toolbar(
     };
     let gap = if phone { 0.0 } else { space::XS };
     let label = ModelLabel::new(ui, view, session);
-    // Skill, send and (while running) stop share the row with the model.
+    // Image, send and (while running) stop share the row with the model and
+    // the mode word.
     let buttons = if running { 3.0 } else { 2.0 };
-    let room = ui.available_width() - buttons * (height + gap) - gap;
+    let mode = ModeWord::new(ui, session);
+    let room = ui.available_width() - buttons * (height + gap) - gap - mode.width(ui) - gap;
     let note = model::next_turn_note(view, session).filter(|_| running);
     // Too narrow for the note beside the button (phone): a line of its own.
     let inline = note
@@ -518,18 +599,28 @@ fn toolbar(
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let skills_open = view.nav.picker == Some(Picker::Skill);
-            if tool_button(ui, icons::SQUARE_SLASH, "스킬", height, true, p.icon_muted).clicked()
-            {
-                state.refocus = true;
-                if skills_open {
-                    out.push(Action::ClosePicker);
-                } else {
-                    state.manual = true;
-                    state.dismissed = false;
-                    out.push(Action::OpenPicker(Picker::Skill));
+            // Lit while the message carries images.
+            let (color, lit) = if state.images.is_empty() {
+                (p.icon_muted, Color32::TRANSPARENT)
+            } else {
+                (p.icon, p.selected)
+            };
+            let fill = ui.painter().add(egui::Shape::Noop);
+            let image = tool_button(ui, icons::PAPERCLIP, "이미지 첨부", height, true, color);
+            let radius = button_radius(height);
+            ui.painter()
+                .set(fill, egui::Shape::rect_filled(image.rect, radius, lit));
+            if image.clicked() {
+                state.refocus = !phone;
+                // Here and now: a browser opens it only during the tap.
+                attach::pick(ui.ctx(), &state.inbox, session.id.clone(), &state.picking);
+                if cfg!(all(not(target_arch = "wasm32"), not(target_os = "macos"))) {
+                    out.push(Action::Toast(
+                        "이 플랫폼에서는 끌어다 놓아 첨부해 주세요".into(),
+                    ));
                 }
             }
+            mode.show(ui, view, session, state, height, out);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_send = sendable(view, session, state);
                 let send = tool_button(ui, icons::SEND, "보내기", height, can_send, p.icon);
@@ -573,6 +664,96 @@ fn toolbar(
     );
 }
 
+/// The mode as a coloured word: Tab or a click switches it. Beside it, only
+/// while the mode is not in force yet, why.
+struct ModeWord {
+    word: Arc<egui::Galley>,
+    note: Option<Arc<egui::Galley>>,
+}
+
+impl ModeWord {
+    fn new(ui: &Ui, session: &SessionSummary) -> Self {
+        let p = theme::palette(ui.ctx());
+        let (word, color) = match session.mode.selected {
+            Mode::Tweak => ("tweak", p.tweak),
+            Mode::Deck => ("deck", p.deck),
+        };
+        let style = ultima_egui::tokens::TypeStyle {
+            weight: 600,
+            ..theme::text::BODY
+        };
+        let note = match &session.mode.badge {
+            ModeBadge::Applied | ModeBadge::AppliedAccumulated => None,
+            ModeBadge::Pending => Some(("다음 턴부터", p.text_faint)),
+            ModeBadge::Partial => Some(("부분 적용", p.text_faint)),
+            ModeBadge::Failed { .. } => Some(("적용 실패", p.danger)),
+        };
+        let lay =
+            |text: &str, font, color| ui.painter().layout_no_wrap(text.to_owned(), font, color);
+        Self {
+            word: lay(word, theme::font(style), color),
+            note: note.map(|(text, color)| lay(text, theme::font(theme::text::META), color)),
+        }
+    }
+
+    /// The word with its padding, and the note after it.
+    fn width(&self, ui: &Ui) -> f32 {
+        let note = self.note.as_ref();
+        let note = note.map_or(0.0, |n| ui.spacing().item_spacing.x + n.size().x);
+        self.word.size().x + 2.0 * space::SM + note
+    }
+
+    fn show(
+        self,
+        ui: &mut Ui,
+        view: &View,
+        session: &SessionSummary,
+        state: &mut ComposerState,
+        height: f32,
+        out: &mut Actions,
+    ) {
+        let phone = view.layout == ScreenLayout::Phone;
+        let enabled = view.can_act();
+        let size = vec2(self.word.size().x + 2.0 * space::SM, height);
+        let (rect, response) = ui.allocate_exact_size(size, clickable(enabled));
+        let label = self.word.text().to_owned();
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, &label));
+        if enabled && response.hovered() {
+            ui.painter()
+                .rect_filled(rect, button_radius(height), ultima_egui::hover_fill(ui));
+        }
+        let at = rect.center() - self.word.size() / 2.0;
+        ui.painter().galley(at, self.word, Color32::PLACEHOLDER);
+        let hint = match &session.mode.badge {
+            ModeBadge::Failed {
+                reason: ModeFailure::SourceMissing { path },
+            } => format!("스킬 파일이 없어요: {path}"),
+            ModeBadge::Failed {
+                reason: ModeFailure::HarnessRestartFailed { message },
+            } => message.clone(),
+            _ if phone => "눌러서 전환".to_owned(),
+            _ => "Tab이나 클릭으로 전환".to_owned(),
+        };
+        if pointer(response, enabled).on_hover_text(&hint).clicked() {
+            state.refocus = !phone;
+            let mode = match session.mode.selected {
+                Mode::Tweak => Mode::Deck,
+                Mode::Deck => Mode::Tweak,
+            };
+            set_mode(session, mode, out);
+        }
+        if let Some(note) = self.note {
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(note.size().x, height), Sense::hover());
+            let text = note.text().to_owned();
+            response.widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+            let at = pos2(rect.left(), rect.center().y - note.size().y / 2.0);
+            ui.painter().galley(at, note, Color32::PLACEHOLDER);
+            response.on_hover_text(hint);
+        }
+    }
+}
+
 /// Ghost icon button: 24 with a 16 glyph, or a 44 touch target with 18.
 fn tool_button(
     ui: &mut Ui,
@@ -588,16 +769,8 @@ fn tool_button(
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label));
     let hovered = enabled && response.hovered();
     if hovered {
-        let radius = if touch {
-            theme::radius::CARD
-        } else {
-            theme::radius::CONTROL
-        };
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(radius as u8),
-            ultima_egui::hover_fill(ui),
-        );
+        ui.painter()
+            .rect_filled(rect, button_radius(side), ultima_egui::hover_fill(ui));
     }
     let color = match (enabled, hovered) {
         (false, _) => ultima_egui::fade(p.icon_muted, 0.4),
@@ -607,6 +780,15 @@ fn tool_button(
     let size = if touch { 18.0 } else { icon::COMPONENT };
     paint_icon(ui, rect.center(), glyph_char, size, color);
     pointer(response, enabled).on_hover_text(label)
+}
+
+fn button_radius(side: f32) -> CornerRadius {
+    let radius = if side >= layout::TOUCH_ICON {
+        theme::radius::CARD
+    } else {
+        theme::radius::CONTROL
+    };
+    CornerRadius::same(radius as u8)
 }
 
 /// What the model button says: provider mark, model, effort.

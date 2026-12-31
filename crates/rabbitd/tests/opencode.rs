@@ -518,3 +518,46 @@ async fn a_session_resumes_after_a_restart() {
     assert_eq!(fake.log("instructions.path"), file);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn images_reach_opencode_where_it_takes_them() {
+    const SHOT: &str = "00112233445566778899aabbccddeeff";
+    let fake = Fake::new();
+    let (daemon, mut client, session) = start(&fake, "a/plain").await;
+    client
+        .upload(&session, SHOT, ImageFormat::Png, b"\x89PNG\r\n\x1a\n")
+        .await
+        .unwrap();
+    let from = client.events.len();
+    client.send_images(&session, "look", &[SHOT]).await;
+    assert_eq!(client.turn_end(from).await, TurnOutcome::Completed);
+    let stdin = fake.log("stdin.log");
+    let prompt = stdin
+        .lines()
+        .find(|l| l.contains("\"session/prompt\""))
+        .unwrap();
+    let prompt: serde_json::Value = serde_json::from_str(prompt).unwrap();
+    let parts = prompt["params"]["prompt"].as_array().unwrap();
+    let image = serde_json::json!(
+        {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}
+    );
+    assert!(parts.contains(&image), "{parts:?}");
+    daemon.shutdown().await;
+
+    // One that takes none fails the turn and goes on working.
+    fake.flag("no-images", true);
+    let daemon = Daemon::start(fake.config()).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    let from = client.events.len();
+    client.send_images(&session, "look again", &[SHOT]).await;
+    let outcome = client.turn_end(from).await;
+    assert!(
+        matches!(&outcome, TurnOutcome::Failed { message } if message.contains("이미지")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        say(&mut client, &session, "hi").await,
+        TurnOutcome::Completed
+    );
+    daemon.shutdown().await;
+}

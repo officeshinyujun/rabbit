@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Align2, Role, Sense, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align2, Color32, FontId, Role, Sense, Ui, WidgetInfo, pos2, vec2};
 use rabbit_protocol::{ItemBody, TimelineItem, Timestamp, ToolStatus};
 
 use super::is_subagent;
@@ -31,14 +31,21 @@ fn doing(items: &[TimelineItem]) -> String {
             }
         )
     };
-    // A subagent's own tools say less than "a subagent is at work".
-    let tools = turn.iter().rev().filter(running);
-    let tool = tools
-        .clone()
-        .find(|i| i.parent.is_none())
-        .or_else(|| tools.clone().next());
-    if let Some(ItemBody::ToolCall { name, summary, .. }) = tool.map(|i| &i.body) {
-        return tool_phrase(name, summary);
+    // A running row says what it is itself; only a subagent's work, shown in
+    // its card, is named here.
+    if let Some(tool) = turn.iter().rev().find(running) {
+        let inside = tool.parent.is_some()
+            || matches!(&tool.body, ItemBody::ToolCall { name, .. } if is_subagent(name));
+        let own_row = turn
+            .iter()
+            .filter(|i| running(i) && i.parent.is_none())
+            .any(|i| !matches!(&i.body, ItemBody::ToolCall { name, .. } if is_subagent(name)));
+        if own_row {
+            return "작업 중".into();
+        }
+        if inside {
+            return "서브에이전트 작업 중".into();
+        }
     }
     let last = turn
         .iter()
@@ -54,22 +61,31 @@ fn doing(items: &[TimelineItem]) -> String {
     }
 }
 
-fn tool_phrase(name: &str, summary: &str) -> String {
-    if is_subagent(name) {
-        return "서브에이전트 작업 중".into();
+/// `parts` as one line with a highlight running left to right through it.
+pub(super) fn shimmer(
+    parts: &[(&str, FontId)],
+    base: Color32,
+    bright: Color32,
+    time: f64,
+) -> LayoutJob {
+    let count = parts.iter().map(|(t, _)| t.chars().count()).sum::<usize>() as f32;
+    let sweep = (time / SWEEP_SECS).fract() as f32;
+    let centre = sweep * (count + 2.0 * SPREAD) - SPREAD;
+    let mut job = LayoutJob::default();
+    let mut i = 0;
+    for (text, font) in parts {
+        for c in text.chars() {
+            let light = (1.0 - (i as f32 - centre).abs() / SPREAD).max(0.0);
+            let color = base.lerp_to_gamma(bright, light);
+            job.append(
+                c.encode_utf8(&mut [0; 4]),
+                0.0,
+                TextFormat::simple(font.clone(), color),
+            );
+            i += 1;
+        }
     }
-    let name = name.rsplit("__").next().unwrap_or(name);
-    let file = summary.lines().next().unwrap_or_default();
-    let file = file.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let file = if file.is_empty() { "파일" } else { file };
-    match name.to_ascii_lowercase().as_str() {
-        "read" => format!("{file} 읽는 중"),
-        "edit" | "write" | "multiedit" | "notebookedit" => format!("{file} 수정 중"),
-        "bash" => "명령 실행 중".into(),
-        "grep" | "glob" => "파일 찾는 중".into(),
-        "websearch" | "webfetch" => "웹에서 찾는 중".into(),
-        _ => format!("{name} 실행 중"),
-    }
+    job
 }
 
 /// The items after the last finished turn.
@@ -114,21 +130,8 @@ pub fn show(ui: &mut Ui, view: &View, items: &[TimelineItem]) {
     );
     logo::paint(ui, mark, ultima_egui::fade(p.text, alpha));
 
-    // A highlight running left to right through the words.
-    let count = what.chars().count() as f32;
-    let sweep = (time / SWEEP_SECS).fract() as f32;
-    let centre = sweep * (count + 2.0 * SPREAD) - SPREAD;
     let font = theme::font(theme::text::BODY);
-    let mut job = LayoutJob::default();
-    for (i, c) in what.chars().enumerate() {
-        let light = (1.0 - (i as f32 - centre).abs() / SPREAD).max(0.0);
-        let color = p.text_faint.lerp_to_gamma(p.text, light);
-        job.append(
-            c.encode_utf8(&mut [0; 4]),
-            0.0,
-            TextFormat::simple(font.clone(), color),
-        );
-    }
+    let job = shimmer(&[(&what, font)], p.text_faint, p.text, time);
     let words = ui.painter().layout_job(job);
     let at = pos2(
         mark.right() + space::SM,
@@ -167,6 +170,7 @@ mod tests {
             text: "해 줘".into(),
             skill: None,
             queued,
+            images: Vec::new(),
         }
     }
 
@@ -189,7 +193,7 @@ mod tests {
             11,
             tool("Edit", "src/a/retry.ts", ToolStatus::Running),
         ));
-        assert_eq!(doing(&items), "retry.ts 수정 중");
+        assert_eq!(doing(&items), "작업 중");
         items[1] = item(11, tool("Bash", "npm test", ToolStatus::Succeeded));
         assert_eq!(doing(&items), "생각하는 중");
         let text = ItemBody::AssistantText {

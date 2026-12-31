@@ -9,7 +9,9 @@ use crate::action::Actions;
 use crate::chrome;
 use crate::theme::{self, layout, space};
 use crate::ui_state::{Layout as ScreenLayout, RightTab, View, ViewStates};
-use crate::views::{cards, composer, header, pickers, right_panel, settings, sidebar, timeline};
+use crate::views::{
+    attachments, cards, composer, header, pickers, right_panel, settings, sidebar, timeline,
+};
 
 /// Shell-owned layout memory.
 #[derive(Debug, Clone, Default)]
@@ -23,6 +25,9 @@ pub struct ShellState {
     /// Width of the top row's left end under the traffic lights (macOS window
     /// outside fullscreen, set by the app from `chrome::sync`; else 0).
     pub lights_w: f32,
+    /// The conversation this frame, when its composer is on screen: where the
+    /// drop overlay goes.
+    pub conversation: Option<Rect>,
 }
 
 /// Which layout a window of this width gets.
@@ -60,12 +65,21 @@ pub fn show(ui: &mut Ui, view: &View, states: &mut ViewStates, out: &mut Actions
         );
         chrome::gestures(ui.ctx(), &drag);
     }
+    states.shell.conversation = None;
     let anchor = match view.layout {
         ScreenLayout::Desktop => desktop(ui, full, view, states, out),
         ScreenLayout::Phone => phone(ui, full, view, states, out),
     };
     let query = states.composer.skill_query();
     pickers::show(ui.ctx(), view, anchor, query, &mut states.pickers, out);
+    if let Some(url) = &view.nav.viewer {
+        attachments::viewer(ui.ctx(), view, url, out);
+    }
+    if let Some(rect) = states.shell.conversation
+        && attachments::dragging(ui.ctx())
+    {
+        attachments::drop_overlay(ui.ctx(), rect);
+    }
 }
 
 fn child(ui: &mut Ui, rect: Rect) -> Ui {
@@ -146,6 +160,10 @@ fn desktop(
         pos2(centre.right() - space::LG, centre.top() + layout::HEADER_H),
     );
     header::show(&mut child(ui, head), view, &mut states.header, out);
+    if view.session().is_some() {
+        let below = pos2(centre.left(), head.bottom());
+        states.shell.conversation = Some(Rect::from_min_max(below, centre.max));
+    }
 
     let body = Rect::from_min_max(
         pos2(lane_x, head.bottom()),
@@ -197,6 +215,10 @@ fn phone(
         )
     };
     header::show(&mut child(ui, head), view, &mut states.header, out);
+    states.shell.conversation = Some(Rect::from_min_max(
+        pos2(full.left(), head.bottom()),
+        full.max,
+    ));
     let m = layout::PHONE_MARGIN;
     let body = Rect::from_min_max(
         pos2(full.left() + m, head.bottom()),

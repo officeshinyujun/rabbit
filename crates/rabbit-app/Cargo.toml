@@ -19,8 +19,9 @@ ewebsock = "0.8"
 serde_json = "1"
 # The pairing link as a QR code (pure Rust, builds for wasm).
 qrcode = { version = "0.14", default-features = false }
-# Mockup previews are PNG.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# Mockup previews are PNG; attachments are read in these four and sent as PNG
+# or JPEG (`attach`).
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # `Instant` that also works on wasm32.
 web-time = "1"
 # The terminal tab's emulator (grid, scrollback, reflow, selection). Its tty
@@ -43,6 +44,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSToolbar", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString"] }
 raw-window-handle = "0.6"
+# The image button's file dialog (`attach::pick`).
+rfd = { version = "0.16", default-features = false }
 
 # The web client (`web`). WebGL2 (`glow`) instead of the native default wgpu:
 # every phone browser has it, and the .wasm is much smaller.
@@ -53,7 +56,7 @@ js-sys = "0.3"
 log = "0.4"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["BinaryType", "Document", "Element", "EventTarget", "History", "HtmlCanvasElement", "Location", "MessageEvent", "Navigator", "Storage", "VisibilityState", "WebSocket", "Window"] }
+web-sys = { version = "0.3", features = ["BinaryType", "Blob", "ClipboardEvent", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "Element", "EventTarget", "File", "FileList", "History", "HtmlCanvasElement", "HtmlElement", "HtmlInputElement", "Location", "MessageEvent", "Navigator", "Node", "Storage", "VisibilityState", "WebSocket", "Window"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }

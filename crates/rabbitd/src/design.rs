@@ -15,6 +15,7 @@ use rabbit_protocol::*;
 use serde_json::Value;
 
 use crate::app::{App, fail};
+use crate::attachments;
 use crate::auth::random_hex;
 use crate::store::SeenFile;
 
@@ -575,8 +576,16 @@ impl App {
         &mut self,
         session: &SessionId,
         decision: DesignDecision,
+        images: &[String],
     ) -> Result<Reply, ProtocolError> {
         let i = self.find(session)?;
+        if !images.is_empty() && !matches!(decision, DesignDecision::RequestChanges { .. }) {
+            return Err(fail(
+                ErrorCode::BadRequest,
+                "images go with a change request only",
+            ));
+        }
+        let images = attachments::resolve(&self.config.data_dir, session, images)?;
         // A preview written a moment ago counts as newer than what was seen.
         if self.scan_mockups(i) {
             self.changed(i);
@@ -630,7 +639,7 @@ impl App {
                 )
             }
             DesignDecision::RequestChanges { feedback } => {
-                if feedback.trim().is_empty() {
+                if feedback.trim().is_empty() && images.is_empty() {
                     return Err(fail(ErrorCode::BadRequest, "say what to change"));
                 }
                 design.phase = DesignPhase::Mockup;
@@ -647,7 +656,7 @@ impl App {
         self.check_figma(i);
         self.apply_gate(i);
         // Also the timeline record of the decision.
-        self.queue_message(i, message, None);
+        self.queue_message(i, message, None, images);
         Ok(Reply::Ok)
     }
 }

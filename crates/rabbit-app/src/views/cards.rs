@@ -903,6 +903,7 @@ fn skip_reasons(
                 out.request(Request::DecideDesign {
                     session_id: session.id.clone(),
                     decision: DesignDecision::Skip { reason },
+                    images: Vec::new(),
                 });
             }
         }
@@ -1024,6 +1025,7 @@ pub fn mockup_review(
     let decide = |decision| Request::DecideDesign {
         session_id: session.id.clone(),
         decision,
+        images: Vec::new(),
     };
 
     ui.push_id(("review", &session.id), |ui| {
@@ -1293,6 +1295,7 @@ mod tests {
                     mockup: "/mockups/0a1b2c/b.png".into(),
                     chosen: Some("/mockups/0a1b2c/b.png".into()),
                 },
+                images: Vec::new(),
             }]
         );
     }
@@ -1307,6 +1310,7 @@ mod tests {
                 decision: DesignDecision::Skip {
                     reason: SkipReason::Urgent
                 },
+                images: Vec::new(),
             }]
         );
         let opened = click(fixtures::mockup_review(), "시안 A Figma에서 열기");

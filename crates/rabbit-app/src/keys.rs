@@ -9,6 +9,8 @@
 //!   Tab → `ToggleMode` (never indents, never moves focus). With a picker
 //!   open, Enter / Tab → `PickerAccept`, ↑ / ↓ → `PickerUp` / `PickerDown`,
 //!   Esc → `PickerDismiss`. Shift+Enter is left to egui (new line).
+//! - With an image shown large, Esc → `CloseViewer` and nothing else: the
+//!   focused field and the shell never see it.
 //!
 //! A session's name field is egui's own, but for Enter and Esc during
 //! composition, which only finish the syllable.
@@ -31,6 +33,8 @@ pub enum KeyIntent {
     PickerDown,
     PickerAccept,
     PickerDismiss,
+    /// Close the image shown large.
+    CloseViewer,
     /// The add-project path field: ↑ / ↓, Enter, Tab.
     FolderUp,
     FolderDown,
@@ -46,6 +50,8 @@ pub struct KeyContext {
     pub folder_focused: bool,
     pub rename_focused: bool,
     pub terminal_focused: bool,
+    /// A sent image is shown large.
+    pub viewer_open: bool,
 }
 
 #[derive(Debug, Default)]
@@ -82,6 +88,16 @@ impl KeyFilter {
         for event in events {
             let mut keep = true;
             match &event {
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                } if cx.viewer_open => {
+                    keep = false;
+                    if !(self.composing() || committed) {
+                        intents.push(KeyIntent::CloseViewer);
+                    }
+                }
                 Event::Ime(ImeEvent::Preedit { text, .. }) => self.preedit.clone_from(text),
                 Event::Ime(ImeEvent::Commit(text)) => {
                     self.preedit.clear();
@@ -260,6 +276,31 @@ mod tests {
         };
         let (intents, _) = run(&mut f, composer, vec![key(Key::Enter, Modifiers::NONE)]);
         assert_eq!(intents, [KeyIntent::Send]);
+    }
+
+    #[test]
+    fn esc_closes_the_large_view_and_reaches_nothing_else() {
+        for cx in [
+            KeyContext::default(),
+            KeyContext {
+                composer_focused: true,
+                picker_open: true,
+                ..KeyContext::default()
+            },
+            KeyContext {
+                terminal_focused: true,
+                ..KeyContext::default()
+            },
+        ] {
+            let cx = KeyContext {
+                viewer_open: true,
+                ..cx
+            };
+            let mut f = KeyFilter::default();
+            let (intents, rest) = run(&mut f, cx, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert_eq!(intents, [KeyIntent::CloseViewer]);
+            assert!(rest.is_empty());
+        }
     }
 
     #[test]

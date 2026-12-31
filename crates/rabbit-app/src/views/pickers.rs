@@ -18,7 +18,7 @@ use ultima_egui::icons;
 use ultima_egui::tokens::{TypeStyle, shadow};
 
 use super::logo::{self, Provider};
-use super::{composer, header::harness_name, model, surface};
+use super::{header::harness_name, model, surface};
 use crate::action::{Action, Actions, Anchor};
 use crate::keys::KeyIntent;
 use crate::theme::{self, Palette, icon, layout, space};
@@ -147,7 +147,7 @@ fn skill_picker(
         }
     }
     let phone = view.layout == ScreenLayout::Phone;
-    let bottom = anchor.composer.top() - composer::mode_row_above(view.layout) - SKILL_GAP;
+    let bottom = anchor.composer.top() - SKILL_GAP;
     let width = layout::SKILL_PICKER_W.min(anchor.composer.width());
     // Panel = 4 + head + list + keys + 4, under the window header.
     let chrome = 2.0 * space::XS + LABEL_ROW_H * if phone { 1.0 } else { 2.0 };

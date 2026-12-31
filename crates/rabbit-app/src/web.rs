@@ -39,6 +39,7 @@ pub fn start() {
                 eframe::WebOptions::default(),
                 Box::new(|cc| {
                     ultima_egui::install(&cc.egui_ctx);
+                    crate::attach::watch_paste(&cc.egui_ctx);
                     Ok(Box::new(WebApp::new(&cc.egui_ctx)))
                 }),
             )
@@ -315,6 +316,8 @@ impl eframe::App for WebApp {
                 next
             }
         };
+        // Pasted with no composer on screen: not kept for a later one.
+        drop(crate::attach::take_pasted());
         if let Some(screen) = next {
             self.screen = screen;
             ctx.request_repaint();

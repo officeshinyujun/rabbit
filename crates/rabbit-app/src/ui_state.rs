@@ -65,6 +65,8 @@ pub struct Nav {
     /// The 터미널 tab also covers the centre column (desktop).
     pub terminal_wide: bool,
     pub picker: Option<Picker>,
+    /// The sent image shown large over the window (its daemon path).
+    pub viewer: Option<String>,
     /// Phone: showing the session (true) or the list (false).
     pub phone_in_session: bool,
     /// The mockup picked for review, shared by the review card and the 시안

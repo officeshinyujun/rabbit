@@ -551,6 +551,7 @@ fn user(id: &str, at: Timestamp, text: &str, skill: Option<&str>) -> TimelineIte
             text: text.into(),
             skill,
             queued: false,
+            images: Vec::new(),
         },
     )
 }

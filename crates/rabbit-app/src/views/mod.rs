@@ -3,6 +3,7 @@
 //! in your own file.
 
 pub mod add_project;
+pub mod attachments;
 pub mod cards;
 pub mod composer;
 pub mod header;

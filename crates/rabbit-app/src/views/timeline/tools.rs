@@ -1,15 +1,16 @@
-//! Tool call rows (spec §4): status · name · target · note, no background.
-//! A click opens the raw input and output underneath.
+//! Tool call rows: what kind of work · what it did · to what, no background.
+//! A click opens the input and output underneath. A finished run of rows folds
+//! into one.
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{
-    Align, Color32, Galley, Id, Label, Margin, Rect, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo,
-    pos2, vec2,
+    Align, Align2, Color32, Galley, Id, Label, Margin, Rect, Response, ScrollArea, Sense, Ui,
+    UiBuilder, WidgetInfo, pos2, vec2,
 };
 use rabbit_protocol::{ItemBody, TimelineItem, ToolStatus};
 use serde_json::Value;
+use std::time::Duration;
 use ultima_egui::icons;
-use ultima_egui::prelude::{Spinner, SpinnerSize};
 
 use crate::theme::{self, icon, layout, space};
 use crate::ui_state::{Layout as ScreenLayout, View};
@@ -22,8 +23,6 @@ const DETAIL_MAX_H: f32 = 240.0;
 /// Shown in the detail; "copy" always gives everything.
 const DETAIL_MAX_LINES: usize = 200;
 const DETAIL_MAX_CHARS: usize = 20_000;
-/// Longer tool names are cut here.
-const NAME_MAX_W: f32 = 160.0;
 
 /// Set for one frame when a row opens or closes, so the timeline stays put.
 pub fn toggled_id() -> Id {
@@ -83,24 +82,159 @@ fn note<'a>(status: &ToolStatus, output: Option<&'a str>) -> Option<&'a str> {
     })
 }
 
+/// What a row says: an icon for the kind of work, the verb, and what it acted
+/// on. `code` targets are set in mono.
+struct Phrase<'a> {
+    icon: char,
+    verb: String,
+    target: &'a str,
+    code: bool,
+}
+
+fn phrase<'a>(name: &'a str, summary: &'a str, input: &'a Value, running: bool) -> Phrase<'a> {
+    let say = |icon, done: &str, doing: &str, target, code| Phrase {
+        icon,
+        verb: if running { doing } else { done }.to_owned(),
+        target,
+        code,
+    };
+    let short = short_name(name);
+    match short.to_ascii_lowercase().as_str() {
+        "read" => say(icons::FILE_TEXT, "읽음", "읽는 중", summary, true),
+        "edit" | "multiedit" | "notebookedit" | "patch" => {
+            say(icons::FILE_PEN, "수정", "수정 중", summary, true)
+        }
+        "write" => say(icons::FILE_PEN, "작성", "작성 중", summary, true),
+        "bash" => match input["description"].as_str().filter(|d| !d.is_empty()) {
+            Some(what) => say(icons::TERMINAL, "실행함 ·", "실행 중 ·", what, false),
+            None => say(icons::TERMINAL, "실행함", "실행 중", summary, true),
+        },
+        "grep" | "glob" => say(icons::SEARCH, "검색", "검색 중", summary, true),
+        "websearch" => say(icons::GLOBE, "웹 검색", "웹 검색 중", summary, false),
+        "webfetch" => say(icons::GLOBE, "웹 읽음", "웹 읽는 중", summary, true),
+        _ => Phrase {
+            icon: icons::WRENCH,
+            verb: if running {
+                format!("{short} 실행 중")
+            } else {
+                short.to_owned()
+            },
+            target: summary,
+            code: true,
+        },
+    }
+}
+
+fn row_height(view: &View) -> f32 {
+    match view.layout {
+        ScreenLayout::Desktop => layout::TOOL_ROW_H,
+        ScreenLayout::Phone => layout::PHONE_TOOL_ROW_H,
+    }
+}
+
+/// A full-width clickable row with its icon painted.
+fn row(ui: &mut Ui, view: &View, glyph: char) -> (Rect, Response) {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), row_height(view)), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let p = theme::palette(ui.ctx());
+        ui.painter().text(
+            pos2(rect.left() + icon::MD / 2.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            glyph,
+            theme::icon_font(icon::MD),
+            p.icon_muted,
+        );
+    }
+    (rect, response)
+}
+
+fn paint_at(ui: &Ui, x: f32, cy: f32, galley: std::sync::Arc<Galley>, color: Color32) -> f32 {
+    let width = galley.size().x;
+    let at = pos2(x, cy - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, color);
+    x + width
+}
+
+/// The one row a finished run of rows folds into. Returns whether it was
+/// clicked.
+pub fn group_row(ui: &mut Ui, view: &View, label: &str, open: bool) -> bool {
+    let (rect, response) = row(ui, view, icons::HAMMER);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| WidgetInfo::selected(egui::Role::Button, true, open, label));
+    if ui.is_rect_visible(rect) {
+        let p = theme::palette(ui.ctx());
+        let color = if response.hovered() {
+            p.text
+        } else {
+            p.text_muted
+        };
+        let x = rect.left() + icon::MD + space::SM;
+        let text = one_line(
+            ui,
+            label,
+            theme::font(theme::text::BODY),
+            color,
+            rect.right() - x - icon::MD - space::SM,
+        );
+        let end = paint_at(ui, x, rect.center().y, text, color);
+        ui.painter().text(
+            pos2(end + space::SM, rect.center().y),
+            Align2::LEFT_CENTER,
+            if open {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            },
+            theme::icon_font(icon::MD),
+            p.icon_muted,
+        );
+    }
+    response.clicked()
+}
+
+/// A question that was answered.
+pub fn answered_row(ui: &mut Ui, view: &View, said: &str) {
+    let (rect, response) = row(ui, view, icons::MESSAGE_CIRCLE);
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, said));
+    if ui.is_rect_visible(rect) {
+        let p = theme::palette(ui.ctx());
+        let x = rect.left() + icon::MD + space::SM;
+        let text = one_line(
+            ui,
+            said,
+            theme::font(theme::text::BODY),
+            p.text_muted,
+            rect.right() - x,
+        );
+        paint_at(ui, x, rect.center().y, text, p.text_muted);
+    }
+    response.on_hover_text(said);
+}
+
 fn tool_row(ui: &mut Ui, view: &View, item: &TimelineItem) {
     let ItemBody::ToolCall {
         name,
         summary,
+        input,
         status,
         output,
-        ..
+        ended_at,
     } = &item.body
     else {
         return;
     };
     let p = theme::palette(ui.ctx());
-    let row_h = match view.layout {
-        ScreenLayout::Desktop => layout::TOOL_ROW_H,
-        ScreenLayout::Phone => layout::PHONE_TOOL_ROW_H,
+    let running = *status == ToolStatus::Running;
+    let said = phrase(name, summary, input, running);
+    let glyph = match status {
+        ToolStatus::Succeeded | ToolStatus::Running => said.icon,
+        ToolStatus::AwaitingApproval { .. } => icons::CIRCLE_PAUSE,
+        ToolStatus::Denied => icons::LOCK,
+        ToolStatus::Failed => icons::X,
+        ToolStatus::Cancelled => icons::CIRCLE_SLASH,
     };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+    let (rect, response) = row(ui, view, glyph);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let id = open_id(item);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -118,84 +252,88 @@ fn tool_row(ui: &mut Ui, view: &View, item: &TimelineItem) {
 
     if ui.is_rect_visible(rect) {
         let cy = rect.center().y;
-        let icon_rect = Rect::from_center_size(
-            pos2(rect.left() + icon::MD / 2.0, cy),
-            vec2(icon::MD, icon::MD),
-        );
-        let status_icon = match status {
-            ToolStatus::Succeeded => Some(icons::CHECK),
-            ToolStatus::AwaitingApproval { .. } => Some(icons::CIRCLE_PAUSE),
-            ToolStatus::Denied => Some(icons::LOCK),
-            ToolStatus::Failed => Some(icons::X),
-            ToolStatus::Cancelled => Some(icons::CIRCLE_SLASH),
-            ToolStatus::Running => None,
-        };
-        match status_icon {
-            Some(glyph) => {
-                ui.painter().text(
-                    icon_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    theme::icon_font(icon::MD),
-                    p.icon_muted,
-                );
-            }
-            None => {
-                // Spinner sm (16) centred on the 12 slot so columns stay put.
-                let at = Rect::from_center_size(icon_rect.center(), vec2(16.0, 16.0));
-                let mut child = ui.new_child(UiBuilder::new().max_rect(at));
-                child.add(Spinner::new().size(SpinnerSize::Sm));
-            }
-        }
-
-        let paint = |ui: &Ui, x: f32, galley: std::sync::Arc<Galley>, color| {
-            let at = pos2(x, cy - galley.size().y / 2.0);
-            ui.painter().galley(at, galley, color);
-        };
         let mut x = rect.left() + icon::MD + space::SM;
-        let name_g = one_line(
-            ui,
-            short_name(name),
-            theme::font(theme::text::LABEL),
-            p.text_muted,
-            NAME_MAX_W,
-        );
-        let name_w = name_g.size().x.max(layout::TOOL_NAME_W);
-        paint(ui, x, name_g, p.text_muted);
-        x += name_w + space::SM;
-
-        let note_g = note(status, output.as_deref()).map(|n| {
-            one_line(
+        // How long: while it runs, and once it is opened.
+        let until = if running {
+            Some(view.clock.now)
+        } else {
+            ended_at.filter(|_| open)
+        };
+        let mut right = rect.right();
+        if let Some(until) = until {
+            let elapsed = view.clock.elapsed(item.created_at, until);
+            let galley = one_line(
                 ui,
-                n,
+                &elapsed,
                 theme::font(theme::text::META),
                 p.text_faint,
                 f32::INFINITY,
-            )
-        });
-        let note_w = note_g.as_ref().map_or(0.0, |g| g.size().x + space::SM);
-        let color = if response.hovered() || open {
-            p.text_muted
+            );
+            right -= galley.size().x;
+            paint_at(ui, right, cy, galley, p.text_faint);
+            right -= space::SM;
+        }
+        let words = theme::font(theme::text::BODY);
+        let code = if said.code {
+            theme::mono(theme::text::MONO_SM)
         } else {
-            p.text_faint
+            words.clone()
         };
-        let target = one_line(
-            ui,
-            summary,
-            theme::mono(theme::text::MONO_SM),
-            color,
-            rect.right() - x - note_w,
-        );
-        let target_w = target.size().x;
-        paint(ui, x, target, color);
-        if let Some(note_g) = note_g {
-            paint(ui, x + target_w + space::SM, note_g, p.text_faint);
+        let verb = format!("{} ", said.verb);
+        let target = said.target.lines().next().unwrap_or_default();
+        if running {
+            let time = ui.input(|i| i.time);
+            let parts = [(verb.as_str(), words), (target, code)];
+            let mut job = super::working::shimmer(&parts, p.text_faint, p.text, time);
+            job.wrap.max_width = (right - x).max(0.0);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            paint_at(ui, x, cy, galley, p.text_faint);
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        } else {
+            let note = note(status, output.as_deref()).map(|n| note_galley(ui, n));
+            let note_w = note.as_ref().map_or(0.0, |g| g.size().x + space::SM);
+            let color = if response.hovered() || open {
+                p.text
+            } else {
+                p.text_muted
+            };
+            let galley = one_line(ui, &verb, words, p.text_faint, right - x);
+            x = paint_at(ui, x, cy, galley, p.text_faint);
+            let galley = one_line(ui, target, code, color, right - x - note_w);
+            x = paint_at(ui, x, cy, galley, color);
+            if let Some(note) = note {
+                paint_at(ui, x + space::SM, cy, note, p.text_faint);
+            }
         }
     }
 
     if open {
         detail(ui, item);
     }
+}
+
+/// The note, with `+N` and `-N` line counts in the diff colours.
+fn note_galley(ui: &Ui, note: &str) -> std::sync::Arc<Galley> {
+    let p = theme::palette(ui.ctx());
+    let mut job = LayoutJob::default();
+    for (i, word) in note.split(' ').enumerate() {
+        let count = |sign: char| {
+            word.strip_prefix(sign)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let color = if count('+') {
+            p.added
+        } else if count('-') {
+            p.removed
+        } else {
+            p.text_faint
+        };
+        let format = TextFormat::simple(theme::font(theme::text::META), color);
+        job.append(word, if i == 0 { 0.0 } else { space::XS }, format);
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// `key: value` lines for objects (strings as they are), JSON otherwise.
@@ -240,7 +378,10 @@ fn detail(ui: &mut Ui, item: &TimelineItem) {
         return;
     };
     let p = theme::palette(ui.ctx());
-    let input = input_text(input);
+    let input = match input["command"].as_str() {
+        Some(command) => format!("$ {command}"),
+        None => input_text(input),
+    };
     let output = output.as_deref().unwrap_or_default();
     // Aligned with the tool name column.
     let indent = icon::MD + space::SM;
@@ -327,5 +468,13 @@ mod tests {
         assert_eq!(head.lines().count(), DETAIL_MAX_LINES);
         assert!(rest > 0);
         assert_eq!(note(&ToolStatus::Failed, Some("a\nb")), Some("실패"));
+        let input = serde_json::json!({ "command": "npm test", "description": "테스트 돌리기" });
+        let said = phrase("Bash", "npm test", &input, true);
+        assert_eq!(
+            (said.verb.as_str(), said.target),
+            ("실행 중 ·", "테스트 돌리기")
+        );
+        let said = phrase("read", "src/a.ts", &Value::Null, false);
+        assert_eq!((said.verb.as_str(), said.target), ("읽음", "src/a.ts"));
     }
 }

@@ -35,4 +35,4 @@ pub use event::{
     CommandInfo, Event, PermissionRequest, Question, QuestionOption, SessionInit, ToolCall,
     TurnEnd, parse_line,
 };
-pub use session::{Error, Events, FileEdit, PermissionDecision, Session, SessionOptions};
+pub use session::{Error, Events, FileEdit, Image, PermissionDecision, Session, SessionOptions};

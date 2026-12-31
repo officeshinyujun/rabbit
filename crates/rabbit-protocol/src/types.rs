@@ -570,6 +570,10 @@ pub enum ItemBody {
         skill: Option<SkillChip>,
         /// Waiting for the running turn (or an open prompt) to finish.
         queued: bool,
+        /// `/attachments/<session>/<name>` paths on the daemon, fetched with
+        /// the socket's token.
+        #[serde(default)]
+        images: Vec<String>,
     },
     /// Grows through `Event::TextDelta` while `streaming`.
     AssistantText { text: String, streaming: bool },
@@ -662,6 +666,30 @@ pub struct TerminalExit {
     pub code: Option<u32>,
     /// The signal's description, when one killed it.
     pub signal: Option<String>,
+}
+
+/// What an uploaded image is encoded as. The client converts anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+        }
+    }
 }
 
 /// Terminal bytes, not necessarily UTF-8. Base64 (standard, padded) on the wire.

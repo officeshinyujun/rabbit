@@ -146,6 +146,7 @@ async fn sessions_modes_approvals_and_restart() {
         session_id: session.clone(),
         text: "[tool] go".into(),
         skill: Some("alpha".into()),
+        images: Vec::new(),
     };
     client.request(message).await.unwrap();
     let prompt = phone
@@ -270,6 +271,7 @@ async fn sessions_modes_approvals_and_restart() {
         session_id: session.clone(),
         text: "no mode".into(),
         skill: None,
+        images: Vec::new(),
     };
     let error = client.request(message).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::ModeFailed);
@@ -580,12 +582,45 @@ async fn the_design_stage_locks_screens_until_the_owner_decides() {
         DesignPhase::AwaitingApproval
     );
 
-    let from = client.events.len();
-    let changes = DesignDecision::RequestChanges {
-        feedback: "[draw] tighter".into(),
+    client
+        .upload(&session, SHOT, ImageFormat::Png, &png("shot"))
+        .await
+        .unwrap();
+    let approve_with_image = Request::DecideDesign {
+        session_id: session.clone(),
+        decision: DesignDecision::Approve {
+            mockup: mockup.preview_url.clone(),
+            chosen: None,
+        },
+        images: vec![SHOT.into()],
     };
-    client.decide(&session, changes).await.unwrap();
+    let error = client.request(approve_with_image).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::BadRequest);
+
+    let from = client.events.len();
+    let changes = Request::DecideDesign {
+        session_id: session.clone(),
+        decision: DesignDecision::RequestChanges {
+            feedback: "[draw] tighter".into(),
+        },
+        images: vec![SHOT.into()],
+    };
+    client.request(changes).await.unwrap();
     client.turn_end(from).await;
+    let url = format!("/attachments/{}/{SHOT}.png", session.0);
+    assert!(
+        client
+            .timeline(&session)
+            .await
+            .iter()
+            .any(|i| matches!(&i.body,
+        ItemBody::UserMessage { text, images, .. }
+            if text == "[draw] tighter" && images == std::slice::from_ref(&url)))
+    );
+    assert_eq!(
+        user_content(&world, "[draw] tighter")[0]["source"]["data"],
+        base64(&png("shot"))
+    );
     let stage = client.design(&session).await;
     assert_eq!(stage.phase, DesignPhase::AwaitingApproval);
     assert_eq!(stage.mockups.len(), 2);
@@ -1069,5 +1104,249 @@ async fn a_session_is_renamed_and_deleted() {
     let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
     let client = Client::open(&daemon, None).await;
     assert!(client.snapshot().sessions.is_empty());
+    daemon.shutdown().await;
+}
+
+const SHOT: &str = "00112233445566778899aabbccddeeff";
+const PHOTO: &str = "ffeeddccbbaa99887766554433221100";
+
+fn png(name: &str) -> Vec<u8> {
+    [b"\x89PNG\r\n\x1a\n".as_slice(), name.as_bytes()].concat()
+}
+
+fn jpeg(name: &str) -> Vec<u8> {
+    [b"\xff\xd8\xff".as_slice(), name.as_bytes()].concat()
+}
+
+/// As the protocol writes bytes, which is how the harness gets them too.
+fn base64(data: &[u8]) -> String {
+    let text = serde_json::to_value(TerminalBytes(data.to_vec())).unwrap();
+    text.as_str().unwrap().to_owned()
+}
+
+/// The content of the last user message the fake `claude` got that mentions
+/// `marker` anywhere.
+fn user_content(world: &World, marker: &str) -> serde_json::Value {
+    let log = fs::read_to_string(world.path("bin/stdin.log")).unwrap();
+    let mut messages = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|m| m["type"] == "user" && m.to_string().contains(marker));
+    messages.next_back().expect("not sent")["message"]["content"].clone()
+}
+
+#[tokio::test]
+async fn images_travel_with_a_message() {
+    let (world, claude) = fake_world();
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    let (_, session) = client.new_session(&world.path("project"), "haiku").await;
+    let (_, other) = client.new_session(&world.path("project"), "haiku").await;
+    let folder = world.path("data/attachments").join(&session.0);
+
+    // Only well formed uploads are kept.
+    let large = [png(""), vec![0; MAX_IMAGE_BYTES]].concat();
+    let upper = SHOT.to_uppercase();
+    for (id, format, data) in [
+        ("../../token", ImageFormat::Png, png("a")),
+        (&SHOT[..31], ImageFormat::Png, png("a")),
+        (upper.as_str(), ImageFormat::Png, png("a")),
+        (SHOT, ImageFormat::Png, jpeg("a")),
+        (SHOT, ImageFormat::Jpeg, png("a")),
+        (SHOT, ImageFormat::Png, b"GIF89a".to_vec()),
+        (SHOT, ImageFormat::Png, large),
+    ] {
+        let error = client.upload(&session, id, format, &data).await;
+        assert_eq!(error.unwrap_err().code, ErrorCode::BadRequest, "{id}");
+    }
+    assert!(!folder.exists());
+    let nowhere = SessionId("0000".into());
+    let (shot, photo) = (png("shot"), jpeg("photo"));
+    let error = client.upload(&nowhere, SHOT, ImageFormat::Png, &shot).await;
+    assert_eq!(error.unwrap_err().code, ErrorCode::NotFound);
+
+    let ok = client.upload(&session, SHOT, ImageFormat::Png, &shot).await;
+    assert_eq!(ok.unwrap(), Reply::Ok);
+    let ok = client
+        .upload(&session, PHOTO, ImageFormat::Jpeg, &photo)
+        .await;
+    assert_eq!(ok.unwrap(), Reply::Ok);
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(folder.clone()), 0o700);
+    assert_eq!(mode(folder.join(format!("{SHOT}.png"))), 0o600);
+    // Again is fine; the id never comes to name something else.
+    let again = client.upload(&session, SHOT, ImageFormat::Png, &shot).await;
+    again.unwrap();
+    for (format, data) in [
+        (ImageFormat::Png, png("new")),
+        (ImageFormat::Jpeg, jpeg("new")),
+    ] {
+        let error = client.upload(&session, SHOT, format, &data).await;
+        assert_eq!(error.unwrap_err().code, ErrorCode::BadRequest);
+    }
+
+    // Nothing is delivered when an image is missing or there are too many.
+    let send = |session: &SessionId, images: Vec<String>| Request::SendMessage {
+        session_id: session.clone(),
+        text: "look".into(),
+        skill: None,
+        images,
+    };
+    let unknown = "0".repeat(32);
+    for (to, images, code) in [
+        (&session, vec![SHOT.into(), unknown], ErrorCode::NotFound),
+        (&session, vec!["../x".into()], ErrorCode::NotFound),
+        // Uploaded, but to the other session.
+        (&other, vec![SHOT.into()], ErrorCode::NotFound),
+        (
+            &session,
+            vec![SHOT.into(); MAX_IMAGES + 1],
+            ErrorCode::BadRequest,
+        ),
+    ] {
+        let error = client.request(send(to, images)).await.unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    assert!(client.timeline(&session).await.is_empty());
+    assert_eq!(client.session(&session).title, "새 세션");
+
+    // Words are not needed.
+    let from = client.events.len();
+    let item = client.send_images(&session, "", &[SHOT, PHOTO]).await;
+    client.turn_end(from).await;
+    assert_eq!(client.session(&session).title, "이미지");
+    let urls = [
+        format!("/attachments/{}/{SHOT}.png", session.0),
+        format!("/attachments/{}/{PHOTO}.jpg", session.0),
+    ];
+    let items = client.timeline(&session).await;
+    let sent = items.iter().find(|i| i.id == item).unwrap();
+    assert!(matches!(&sent.body,
+        ItemBody::UserMessage { text, images, .. } if text.is_empty() && *images == urls));
+    let block = |media: &str, data: &[u8]| {
+        serde_json::json!({"type": "image", "source":
+            {"type": "base64", "media_type": media, "data": base64(data)}})
+    };
+    let shot = block("image/png", &png("shot"));
+    let photo = block("image/jpeg", &jpeg("photo"));
+    let content = user_content(&world, &base64(&jpeg("photo")));
+    assert_eq!(content, serde_json::json!([shot, photo]));
+
+    // The images come before the words.
+    let from = client.events.len();
+    client.send_images(&session, "what is this", &[SHOT]).await;
+    client.turn_end(from).await;
+    assert_eq!(
+        user_content(&world, "what is this"),
+        serde_json::json!([shot, {"type": "text", "text": "what is this"}])
+    );
+    // A message without them is the plain string it always was.
+    let from = client.events.len();
+    client.send_message(&session, "no picture").await;
+    client.turn_end(from).await;
+    assert_eq!(user_content(&world, "no picture"), "no picture");
+
+    // Served like a mockup preview.
+    let token = fs::read_to_string(daemon.token_path()).unwrap();
+    for (url, media, data) in [
+        (&urls[0], "image/png", png("shot")),
+        (&urls[1], "image/jpeg", jpeg("photo")),
+    ] {
+        let (head, body) = get(&daemon, url, Some(&token)).await;
+        assert!(head.contains("200"), "{head}");
+        assert_eq!(body, data, "{media}");
+        for wrong in [None, Some("wrong")] {
+            let (head, body) = get(&daemon, url, wrong).await;
+            assert!(head.contains("401") && body.is_empty(), "{head}");
+        }
+    }
+    for path in [
+        "/attachments/../token".to_owned(),
+        format!("/attachments/{}/../../token", session.0),
+        format!("/attachments/{}/{SHOT}.jpg", session.0),
+        format!("/attachments/{}", session.0),
+    ] {
+        let (head, _) = get(&daemon, &path, Some(&token)).await;
+        assert!(head.contains("404"), "{path}: {head}");
+    }
+
+    // They go with the session.
+    let delete = Request::DeleteSession {
+        session_id: session.clone(),
+    };
+    client.request(delete).await.unwrap();
+    assert!(!folder.exists());
+    let (head, _) = get(&daemon, &urls[0], Some(&token)).await;
+    assert!(head.contains("404"), "{head}");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_queued_message_keeps_its_images_across_a_restart() {
+    let (world, claude) = fake_world();
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    let (_, session) = client.new_session(&world.path("project"), "haiku").await;
+    client
+        .upload(&session, SHOT, ImageFormat::Png, &png("shot"))
+        .await
+        .unwrap();
+    client.send_message(&session, "[tool]").await;
+    let waiting = |item: &TimelineItem| {
+        matches!(
+            item.body,
+            ItemBody::ToolCall {
+                status: ToolStatus::AwaitingApproval { .. },
+                ..
+            }
+        )
+        .then_some(())
+    };
+    client.item(0, waiting).await;
+    let queued = client.send_images(&session, "later", &[SHOT]).await;
+    let url = format!("/attachments/{}/{SHOT}.png", session.0);
+    let kept = |items: &[TimelineItem], waiting: bool| {
+        items.iter().any(|i| {
+            i.id == queued
+                && matches!(&i.body, ItemBody::UserMessage { queued, images, .. }
+                    if *queued == waiting && images == std::slice::from_ref(&url))
+        })
+    };
+    assert!(kept(&client.timeline(&session).await, true));
+    daemon.shutdown().await;
+
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    assert!(kept(&client.timeline(&session).await, true));
+    let from = client.events.len();
+    let next = client.send_message(&session, "now").await;
+    client
+        .item(from, |i| (i.id == next).then_some(i.turn).flatten())
+        .await;
+    assert!(kept(&client.timeline(&session).await, false));
+    assert_eq!(
+        user_content(&world, "later")[0]["source"]["data"],
+        base64(&png("shot"))
+    );
+
+    // An image deleted since is refused like one never uploaded.
+    client.turn_end(from).await;
+    fs::remove_file(
+        world
+            .path("data/attachments")
+            .join(&session.0)
+            .join(format!("{SHOT}.png")),
+    )
+    .unwrap();
+    let error = client
+        .request(Request::SendMessage {
+            session_id: session.clone(),
+            text: "gone".into(),
+            skill: None,
+            images: vec![SHOT.into()],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
     daemon.shutdown().await;
 }
