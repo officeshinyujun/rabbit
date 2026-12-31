@@ -562,6 +562,10 @@ impl App {
                 text,
                 skill,
             } => self.send_message(&session_id, text, skill),
+            Request::RenameSession { session_id, title } => {
+                self.rename_session(&session_id, &title)
+            }
+            Request::DeleteSession { session_id } => self.delete_session(&session_id),
             Request::SetMode { session_id, mode } => self.set_mode(&session_id, mode),
             Request::SetModel { session_id, model } => self.set_model(&session_id, model),
             Request::SetEffort { session_id, effort } => self.set_effort(&session_id, effort),
@@ -875,6 +879,44 @@ impl App {
         }));
         self.changed(self.sessions.len() - 1);
         Ok(Reply::SessionCreated { session_id })
+    }
+
+    fn rename_session(&mut self, session: &SessionId, title: &str) -> Result<Reply, ProtocolError> {
+        let i = self.find(session)?;
+        let line = title.trim().lines().next().unwrap_or_default();
+        let title: String = line.chars().filter(|c| !c.is_control()).take(80).collect();
+        if title.trim().is_empty() {
+            return Err(fail(ErrorCode::BadRequest, "empty title"));
+        }
+        // Not `changed`: a new name is not new activity, so the date stays.
+        let row = &mut self.sessions[i].row;
+        row.summary.title = title.trim_end().to_owned();
+        log_store(self.store.save_session(row));
+        self.hub.emit(Event::SessionUpdated {
+            session: Box::new(row.summary.clone()),
+        });
+        Ok(Reply::Ok)
+    }
+
+    fn delete_session(&mut self, session: &SessionId) -> Result<Reply, ProtocolError> {
+        let i = self.find(session)?;
+        self.store
+            .delete_session(session)
+            .map_err(|e| fail(ErrorCode::Internal, format!("could not delete: {e}")))?;
+        // Late events of its process find no session and are ignored; one
+        // still starting is killed when it arrives.
+        if let Some(proc) = self.sessions.remove(i).proc {
+            proc.handle.kill();
+        }
+        // The daemon's own copies. Most sessions have none of them.
+        let data = &self.config.data_dir;
+        let _ = std::fs::remove_dir_all(data.join("mockups").join(&session.0));
+        let _ = std::fs::remove_file(data.join("opencode").join(format!("{}.md", session.0)));
+        let _ = std::fs::remove_dir_all(self.diff_store(session));
+        self.hub.emit(Event::SessionRemoved {
+            session_id: session.clone(),
+        });
+        Ok(Reply::Ok)
     }
 
     /// "Applied" only for what this daemon delivered and the file still says.

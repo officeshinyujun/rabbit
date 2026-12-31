@@ -239,6 +239,11 @@ impl Store {
                     None => self.sessions.push(*session),
                 }
             }
+            Event::SessionRemoved { session_id } => {
+                self.sessions.retain(|s| s.id != session_id);
+                self.timelines.remove(&session_id);
+                self.diffs.remove(&session_id);
+            }
             Event::ItemAdded {
                 ref session_id,
                 ref item,

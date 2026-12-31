@@ -146,6 +146,8 @@ fn all_item_bodies() -> Vec<ItemBody> {
 fn client_messages_roundtrip() {
     let requests = vec![
         Request::RefreshHarnesses,
+        Request::RenameSession { session_id: "s1".into(), title: "새 이름".into() },
+        Request::DeleteSession { session_id: "s1".into() },
         Request::GetRemoteAccess { refresh: true },
         Request::SetRemoteAccess { enabled: true },
         Request::CreatePairing,

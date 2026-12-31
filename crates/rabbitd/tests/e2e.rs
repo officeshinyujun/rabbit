@@ -1024,3 +1024,50 @@ async fn folders_are_suggested_over_the_socket() {
     assert_eq!(found, [("app", true)]);
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_session_is_renamed_and_deleted() {
+    let (world, claude) = fake_world();
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    let (_, session) = client.new_session(&world.path("project"), "haiku").await;
+
+    let rename = |title: &str| Request::RenameSession {
+        session_id: session.clone(),
+        title: title.into(),
+    };
+    let blank = client.request(rename("  \n ")).await.unwrap_err();
+    assert_eq!(blank.code, ErrorCode::BadRequest);
+    let long = format!("  {}\nsecond line", "가".repeat(100));
+    client.request(rename(&long)).await.unwrap();
+    assert_eq!(client.session(&session).title, "가".repeat(80));
+
+    // The first message does not replace a chosen name. Its turn is left
+    // waiting for an approval, and deleted like that.
+    client.send_message(&session, "[tool]").await;
+    client
+        .until(0, |event| match event {
+            Event::SessionUpdated { session } if session.status == SessionStatus::AwaitingUser => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(client.session(&session).title, "가".repeat(80));
+    let delete = Request::DeleteSession {
+        session_id: session.clone(),
+    };
+    client.request(delete.clone()).await.unwrap();
+    let removed = Event::SessionRemoved {
+        session_id: session.clone(),
+    };
+    assert!(client.events.contains(&removed));
+    let gone = client.request(delete).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+
+    daemon.shutdown().await;
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let client = Client::open(&daemon, None).await;
+    assert!(client.snapshot().sessions.is_empty());
+    daemon.shutdown().await;
+}

@@ -17,7 +17,7 @@ use crate::shell;
 use crate::state::Store;
 use crate::terminal::{SelectOp, TerminalOp};
 use crate::ui_state::{RightTab, UiState, View};
-use crate::views::{add_project, composer, right_panel};
+use crate::views::{add_project, composer, right_panel, sidebar};
 
 /// Terminal input per request (the daemon takes at most 64 KiB).
 const INPUT_CHUNK: usize = 64 * 1024;
@@ -183,7 +183,16 @@ impl RabbitApp {
         let Some(client) = &mut self.client else {
             return;
         };
+        let nav = &mut self.ui.nav;
+        let open = nav.selected.clone();
+        let open = open.filter(|id| self.store.session(id).is_some());
         let outcomes = client.poll(&mut self.store);
+        // Deleted, here or from another device: nothing is open any more.
+        if open.is_some_and(|id| self.store.session(&id).is_none()) {
+            nav.selected = None;
+            nav.phone_in_session = false;
+            nav.picker = None;
+        }
         for outcome in outcomes {
             match outcome {
                 Outcome::Welcome { .. } => {
@@ -460,6 +469,7 @@ impl eframe::App for RabbitApp {
             composer_focused: ctx.memory(|m| m.has_focus(composer::input_id())),
             picker_open: self.ui.nav.picker.is_some(),
             folder_focused: ctx.memory(|m| m.has_focus(add_project::path_id())),
+            rename_focused: ctx.memory(|m| m.has_focus(sidebar::rename_id())),
             terminal_focused: ctx.memory(|m| m.has_focus(right_panel::terminal_id())),
         };
         self.intents.extend(self.keys.filter(raw, cx));

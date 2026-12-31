@@ -112,6 +112,15 @@ impl Store {
         Ok(())
     }
 
+    /// The session, its timeline and its delivery records.
+    pub fn delete_session(&self, session: &SessionId) -> Result<()> {
+        let all = self.db.unchecked_transaction()?;
+        all.execute("DELETE FROM sessions WHERE id = ?1", [&session.0])?;
+        all.execute("DELETE FROM items WHERE session = ?1", [&session.0])?;
+        all.execute("DELETE FROM deliveries WHERE session = ?1", [&session.0])?;
+        all.commit()
+    }
+
     /// Insert at the end of the timeline, or replace in place.
     pub fn save_item(&self, session: &SessionId, item: &TimelineItem) -> Result<()> {
         self.db.execute(

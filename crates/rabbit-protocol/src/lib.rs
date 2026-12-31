@@ -76,7 +76,7 @@ pub use types::*;
 use serde::{Deserialize, Serialize};
 
 /// See the crate docs, "Versioning".
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Position in the daemon-wide event stream.
 pub type Seq = u64;
@@ -197,6 +197,12 @@ pub enum Request {
         /// `Skill::id`; one per message.
         skill: Option<String>,
     },
+    /// The first line of `title`, trimmed, at most 80 characters; an empty one
+    /// is refused.
+    RenameSession { session_id: SessionId, title: String },
+    /// Stop whatever the session is running and forget it and its timeline.
+    /// Project files and the harness's own transcript stay.
+    DeleteSession { session_id: SessionId },
     /// Takes effect from the next turn; never touches the running one.
     SetMode { session_id: SessionId, mode: Mode },
     /// `model` is a `ModelInfo::id` of the session's harness. Takes effect from
@@ -387,6 +393,8 @@ pub enum Event {
     ProjectUpdated { project: Project },
     /// Created or changed: status, mode state, title.
     SessionUpdated { session: Box<SessionSummary> },
+    /// Deleted: drop it and everything held for it.
+    SessionRemoved { session_id: SessionId },
     ItemAdded { session_id: SessionId, item: TimelineItem },
     ItemUpdated { session_id: SessionId, item: TimelineItem },
     /// Append to an `AssistantText` item while it is streaming.

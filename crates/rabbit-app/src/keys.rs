@@ -10,6 +10,9 @@
 //!   open, Enter / Tab → `PickerAccept`, ↑ / ↓ → `PickerUp` / `PickerDown`,
 //!   Esc → `PickerDismiss`. Shift+Enter is left to egui (new line).
 //!
+//! A session's name field is egui's own, but for Enter and Esc during
+//! composition, which only finish the syllable.
+//!
 //! With the terminal focused nothing here fires: its keys belong to the shell
 //! (see `views::right_panel`). During composition the keys that would reach
 //! the shell are swallowed like the composer's Enter.
@@ -41,6 +44,7 @@ pub struct KeyContext {
     pub composer_focused: bool,
     pub picker_open: bool,
     pub folder_focused: bool,
+    pub rename_focused: bool,
     pub terminal_focused: bool,
 }
 
@@ -69,7 +73,8 @@ impl KeyFilter {
         // A browser loses the end of a composition when a tap takes the
         // field's focus (the text is already in the field): no field, nothing
         // composing, or the next Enter would be swallowed.
-        let in_field = cx.composer_focused || cx.folder_focused || cx.terminal_focused;
+        let in_field =
+            cx.composer_focused || cx.folder_focused || cx.rename_focused || cx.terminal_focused;
         if cfg!(target_arch = "wasm32") && !in_field {
             self.preedit.clear();
         }
@@ -123,6 +128,11 @@ impl KeyFilter {
                         }
                     }
                 }
+                Event::Key {
+                    key: Key::Enter | Key::Escape,
+                    pressed: true,
+                    ..
+                } if cx.rename_focused && (self.composing() || committed) => keep = false,
                 Event::Key {
                     key, pressed: true, ..
                 } if cx.terminal_focused && (self.composing() || committed) => {
