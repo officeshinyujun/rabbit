@@ -433,6 +433,7 @@ fn route_reply(store: &mut Store, request: &Request, reply: &Reply) {
             },
         ) => store.terminals.attached(terminal, &scrollback.0),
         (_, Reply::RemoteAccess { access }) => store.remote = Some(access.clone()),
+        (_, Reply::AllowAll { enabled }) => store.allow_all = *enabled,
         (Request::CreatePairing, Reply::PairingCreated { pairing }) => {
             // Shown at once; the next status says when it has been used.
             if let Some(remote) = &mut store.remote {

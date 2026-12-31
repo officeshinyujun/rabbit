@@ -307,6 +307,8 @@ pub struct App {
     pub resolved: HashSet<PromptId>,
     pub terminals: Terminals,
     pub remote: Arc<Remote>,
+    /// Claude Code's tool approvals are answered with yes (settings).
+    pub allow_all: bool,
 }
 
 pub fn now() -> Timestamp {
@@ -544,6 +546,14 @@ impl App {
             | Request::CreatePairing
             | Request::CancelPairing
             | Request::RevokeDevice { .. } => return self.remote_access(client, id, request),
+            Request::GetAllowAll => Ok(Reply::AllowAll {
+                enabled: self.allow_all,
+            }),
+            Request::SetAllowAll { enabled } => {
+                self.allow_all = enabled;
+                log_store(self.store.set_meta("allow_all", if enabled { "1" } else { "0" }));
+                Ok(Reply::AllowAll { enabled })
+            }
             Request::AddProject { path, trusted } => self.add_project(&path, trusted),
             Request::SuggestFolders { query } => {
                 return self.suggest_folders(client, id, query);

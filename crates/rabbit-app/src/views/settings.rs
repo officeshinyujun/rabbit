@@ -44,12 +44,19 @@ pub struct SettingsState {
     switching: Option<bool>,
     /// When the daemon was last asked (egui seconds).
     asked_at: Option<f64>,
+    /// What the 모든 명령 자동 허용 switch was set to, until the daemon answers.
+    allowing: Option<bool>,
 }
 
 impl SettingsState {
     /// The daemon answered `SetRemoteAccess`.
     pub fn switched(&mut self) {
         self.switching = None;
+    }
+
+    /// The daemon answered `SetAllowAll`.
+    pub fn allowed(&mut self) {
+        self.allowing = None;
     }
 }
 
@@ -105,6 +112,7 @@ fn column_of(
     match tab {
         SettingsTab::Harnesses => harnesses(ui, view, sidebar, out),
         SettingsTab::Modes => modes(ui, view),
+        SettingsTab::Permissions => permissions(ui, view, state, out),
         SettingsTab::Remote => remote(ui, view, state, out),
     }
     ui.add_space(space::XL);
@@ -156,6 +164,7 @@ fn tabs(ui: &mut Ui, shown: SettingsTab, out: &mut Actions) {
         for (tab, label) in [
             (SettingsTab::Harnesses, "하네스 · 모델"),
             (SettingsTab::Modes, "모드"),
+            (SettingsTab::Permissions, "권한"),
             (SettingsTab::Remote, "원격 접속"),
         ] {
             if segment(ui, label, tab == shown).clicked() && tab != shown {
@@ -241,6 +250,48 @@ fn modes(ui: &mut Ui, view: &View) {
     ui.add_space(space::SM);
     let how = "입력창에서 Tab으로 전환해요";
     note(ui, how, theme::text::META, p.text_faint);
+}
+
+// ---------------------------------------------------------------------------
+// 권한
+// ---------------------------------------------------------------------------
+
+fn permissions(ui: &mut Ui, view: &View, state: &mut SettingsState, out: &mut Actions) {
+    let p = theme::palette(ui.ctx());
+    let current = view.store.allow_all;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = space::MD;
+        let mut on = state.allowing.unwrap_or(current);
+        let enabled = view.can_act() && state.allowing.is_none();
+        let toggle = Switch::without_label(&mut on, "모든 명령 자동 허용").enabled(enabled);
+        if ui.add(toggle).changed() {
+            state.allowing = Some(on);
+            out.request(Request::SetAllowAll { enabled: on });
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = space::SM;
+            let title = if current {
+                "모든 명령 자동 허용 켜짐"
+            } else {
+                "모든 명령 자동 허용 꺼짐"
+            };
+            text(ui, title, theme::text::BODY_STRONG, p.text);
+            let what = if current {
+                "승인 카드 없이 모든 도구를 바로 실행해요. 질문 카드는 계속 떠요."
+            } else {
+                "지금은 Claude Code가 파일 수정이나 명령 실행 전에 승인 카드로 물어봐요. 켜면 묻지 않고 모두 허용해요."
+            };
+            wrapped(ui, what, theme::text::META, p.text_muted);
+            if current {
+                ui.add_space(space::SM);
+                ui.horizontal(|ui| {
+                    glyph(ui, icons::SHIELD_ALERT, icon::LG, p.danger);
+                    let full = "묻지 않고 파일을 고치고 명령을 실행해요. 이 Mac 전체 권한과 같아요.";
+                    wrapped(ui, full, theme::text::META, p.text_muted);
+                });
+            }
+        });
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +792,25 @@ mod tests {
     fn sent(harness: &Harness<'static, Screen>) -> Vec<Action> {
         let polls = |a: &&Action| !matches!(a, Action::Request(Request::GetRemoteAccess { .. }));
         harness.state().sent.iter().filter(polls).cloned().collect()
+    }
+
+    #[test]
+    fn the_permissions_tab_switches_allow_all() {
+        let mut h = screen(SettingsTab::Permissions, RemoteAccess::default());
+        assert!(h.query_by_label("모든 명령 자동 허용 꺼짐").is_some());
+        click(&mut h, "모든 명령 자동 허용");
+        assert_eq!(
+            sent(&h),
+            [Action::Request(Request::SetAllowAll { enabled: true })]
+        );
+        // Until the daemon answers, a second click does nothing.
+        click(&mut h, "모든 명령 자동 허용");
+        assert_eq!(sent(&h).len(), 1);
+
+        h.state_mut().state.allowed();
+        h.state_mut().fixture.store.allow_all = true;
+        h.run_steps(3);
+        assert!(h.query_by_label("모든 명령 자동 허용 켜짐").is_some());
     }
 
     #[test]

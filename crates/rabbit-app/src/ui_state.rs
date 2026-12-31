@@ -34,6 +34,8 @@ pub enum SettingsTab {
     Harnesses,
     /// 모드
     Modes,
+    /// 권한
+    Permissions,
     /// 원격 접속
     Remote,
 }

@@ -823,7 +823,11 @@ impl App {
     /// into the mockup folder pass (FR-24; the adapter refuses anything that
     /// resolves outside it).
     fn auto_allowed(&self, i: usize, request: &PermissionRequest) -> bool {
-        request.tool_name == GATE_TOOL || self.edits_mockup(i, &request.tool_name, &request.input)
+        // A question is not an approval: it needs the user's answer.
+        let everything = self.allow_all && request.questions().is_none();
+        everything
+            || request.tool_name == GATE_TOOL
+            || self.edits_mockup(i, &request.tool_name, &request.input)
     }
 
     async fn permission(&mut self, i: usize, request: PermissionRequest) {

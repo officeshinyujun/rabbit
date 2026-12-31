@@ -166,6 +166,7 @@ impl Daemon {
             id: EnvironmentId(store.meta("environment_id", &random_hex(8))?),
             name: config.name.clone(),
         };
+        let allow_all = store.meta("allow_all", "0")? == "1";
         let mut app = App {
             projects: store.projects()?,
             sessions: Vec::new(),
@@ -176,6 +177,7 @@ impl Daemon {
             environment,
             harness,
             remote: remote.clone(),
+            allow_all,
             opencode: None,
             opencode_commands: Vec::new(),
             checking_opencode: false,

@@ -208,12 +208,12 @@ pub fn ansi(ctx: &Context, index: u8, background: bool) -> Color32 {
         (4 | 12, _) => col(colors(ctx).feedback_info),
         // No token has these two hues.
         (5 | 13, _) => pick(
-            Color32::from_rgb(0xc5, 0x8a, 0xf9),
-            Color32::from_rgb(0x8a, 0x3f, 0xc7),
+            Color32::from_rgb(0x4d, 0x9e, 0xff),
+            Color32::from_rgb(0x1f, 0x6f, 0xe0),
         ),
         _ => pick(
-            Color32::from_rgb(0x4e, 0xc9, 0xc0),
-            Color32::from_rgb(0x0b, 0x7a, 0x75),
+            Color32::from_rgb(0xf5, 0xc2, 0x2e),
+            Color32::from_rgb(0xb7, 0x79, 0x00),
         ),
     };
     if background && matches!(index % 16, 1..=6 | 9..=14) {
@@ -281,12 +281,12 @@ pub fn palette(ctx: &Context) -> Palette {
     let pick = |on_dark, on_light| if dark { on_dark } else { on_light };
     Palette {
         tweak: pick(
-            Color32::from_rgb(0x4e, 0xc9, 0xc0),
-            Color32::from_rgb(0x0b, 0x7a, 0x75),
+            Color32::from_rgb(0xf5, 0xc2, 0x2e),
+            Color32::from_rgb(0xb7, 0x79, 0x00),
         ),
         deck: pick(
-            Color32::from_rgb(0xc5, 0x8a, 0xf9),
-            Color32::from_rgb(0x8a, 0x3f, 0xc7),
+            Color32::from_rgb(0x4d, 0x9e, 0xff),
+            Color32::from_rgb(0x1f, 0x6f, 0xe0),
         ),
         canvas: col(c.bg_canvas),
         sidebar: col(c.bg_sidebar),

@@ -82,6 +82,14 @@ impl Store {
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
     }
 
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO meta VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     fn all<T: DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
         let mut statement = self.db.prepare(sql)?;
         let rows = statement.query_map([], |r| r.get(0))?;

@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Margin, Rect, Response, Role,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Margin, Modifiers, Rect, Response,
+    Role,
     ScrollArea, Sense, TextEdit, TextureOptions, Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
 };
 use rabbit_protocol::{
@@ -32,7 +33,7 @@ use crate::action::{Action, Actions, Anchor};
 use crate::attach::{self, Arrival, Inbox, Source};
 use crate::keys::KeyIntent;
 use crate::theme::{self, icon, layout, space};
-use crate::ui_state::{Layout as ScreenLayout, Picker, View};
+use crate::ui_state::{Layout as ScreenLayout, Picker, SettingsTab, View};
 
 /// The composer text input's id (focus checks in `raw_input_hook`).
 pub fn input_id() -> Id {
@@ -97,9 +98,56 @@ pub struct ComposerState {
     open: Option<Picker>,
     /// Skill picker closed by the user while `/query` is still typed.
     dismissed: bool,
+    /// Messages sent, oldest first: ↑ on an empty input brings them back.
+    history: Vec<String>,
+    /// The `history` entry shown in the input, and what was typed before.
+    recalled: Option<(usize, String)>,
 }
 
 impl ComposerState {
+    fn remember(&mut self, text: &str) {
+        self.recalled = None;
+        if !text.is_empty() && self.history.last().map(String::as_str) != Some(text) {
+            self.history.push(text.to_owned());
+        }
+    }
+
+    /// ↑ / ↓ in the input: step through `history`. Only while the input is
+    /// empty or shows a recalled message, so the arrows still move the cursor
+    /// in text being written.
+    fn step_history(&mut self, up: bool) -> bool {
+        if self
+            .recalled
+            .as_ref()
+            .is_some_and(|(i, _)| self.history[*i] != self.draft)
+        {
+            // Edited since: the text is the user's again.
+            self.recalled = None;
+        }
+        match (&mut self.recalled, up) {
+            (None, true) if self.draft.is_empty() && !self.history.is_empty() => {
+                let last = self.history.len() - 1;
+                self.recalled = Some((last, String::new()));
+                self.draft.clone_from(&self.history[last]);
+            }
+            (Some((i, _)), true) if *i > 0 => {
+                *i -= 1;
+                self.draft.clone_from(&self.history[*i]);
+            }
+            (Some((i, _)), false) if *i + 1 < self.history.len() => {
+                *i += 1;
+                self.draft.clone_from(&self.history[*i]);
+            }
+            (Some(_), false) => {
+                let (_, before) = self.recalled.take().unwrap_or_default();
+                self.draft = before;
+            }
+            (Some(_), true) => {}
+            _ => return false,
+        }
+        true
+    }
+
     /// `/query` while typing a skill name (opens the skill picker).
     pub fn skill_query(&self) -> Option<&str> {
         self.draft
@@ -356,6 +404,7 @@ fn submit(view: &View, session: &SessionSummary, state: &mut ComposerState, out:
         return;
     }
     let text = state.draft.trim_end().to_owned();
+    state.remember(&text);
     let session_id = session.id.clone();
     // The uploads go first, on the same socket: the message can name them
     // without waiting.
@@ -475,6 +524,16 @@ fn input(ui: &mut Ui, view: &View, session: &SessionSummary, state: &mut Compose
         // The composer is laid out in last frame's height: grow past it.
         .min_scrolled_height(INPUT_MAX_H)
         .show(ui, |ui| {
+            if recall_key(ui, view, state) {
+                // Cursor after the recalled text.
+                let id = input_id();
+                if let Some(mut edit) = TextEdit::load_state(ui.ctx(), id) {
+                    let end = egui::text::CCursor::new(state.draft.chars().count());
+                    edit.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    edit.store(ui.ctx(), id);
+                }
+            }
             let input = ui.add(
                 TextEdit::multiline(&mut state.draft)
                     .id(input_id())
@@ -495,6 +554,22 @@ fn input(ui: &mut Ui, view: &View, session: &SessionSummary, state: &mut Compose
                 input.request_focus();
             }
         });
+}
+
+/// ↑ / ↓ with the input focused and no menu open: history. True when the
+/// draft changed.
+fn recall_key(ui: &mut Ui, view: &View, state: &mut ComposerState) -> bool {
+    if view.nav.picker.is_some() || !ui.memory(|m| m.has_focus(input_id())) {
+        return false;
+    }
+    for (key, up) in [(Key::ArrowUp, true), (Key::ArrowDown, false)] {
+        let pressed = ui.input_mut(|i| i.key_pressed(key) && i.modifiers.is_none());
+        if pressed && state.step_history(up) {
+            ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            return true;
+        }
+    }
+    false
 }
 
 fn chip(
@@ -573,12 +648,20 @@ fn toolbar(
     };
     let gap = if phone { 0.0 } else { space::XS };
     let label = ModelLabel::new(ui, view, session);
-    // Image, send and (while running) stop share the row with the model and
-    // the mode word.
-    let buttons = if running { 3.0 } else { 2.0 };
+    // Image and send (stop takes the send button's place while running) share
+    // the row with the model and the mode word.
+    let buttons = 2.0;
     let mode = ModeWord::new(ui, session);
     let room = ui.available_width() - buttons * (height + gap) - gap - mode.width(ui) - gap;
     let note = model::next_turn_note(view, session).filter(|_| running);
+    // Everything allowed: the shield (and its words, when there is room).
+    let allowed = view.store.allow_all;
+    let allow_words = allowed && room - label.width() - gap >= allow_width(ui, true);
+    let room = if allowed {
+        room - allow_width(ui, allow_words) - gap
+    } else {
+        room
+    };
     // Too narrow for the note beside the button (phone): a line of its own.
     let inline = note
         .as_ref()
@@ -622,12 +705,23 @@ fn toolbar(
             }
             mode.show(ui, view, session, state, height, out);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let can_send = sendable(view, session, state);
-                let send = tool_button(ui, icons::SEND, "보내기", height, can_send, p.icon);
-                anchor.send_button = send.rect;
-                if send.clicked() {
-                    state.refocus = !phone;
-                    submit(view, session, state, out);
+                if running {
+                    let stop = stop_button(ui, height, view.can_act());
+                    anchor.send_button = stop.rect;
+                    if stop.clicked() {
+                        state.refocus = !phone;
+                        out.request(Request::Interrupt {
+                            session_id: session.id.clone(),
+                        });
+                    }
+                } else {
+                    let can_send = sendable(view, session, state);
+                    let send = tool_button(ui, icons::SEND, "보내기", height, can_send, p.icon);
+                    anchor.send_button = send.rect;
+                    if send.clicked() {
+                        state.refocus = !phone;
+                        submit(view, session, state, out);
+                    }
                 }
                 let picker_open = view.nav.picker == Some(Picker::Model);
                 let button = model_button(ui, view, label, height, room, picker_open);
@@ -640,24 +734,11 @@ fn toolbar(
                         _ => Action::OpenPicker(Picker::Model),
                     });
                 }
+                if allowed && allow_all_mark(ui, allow_words, view.can_act()).clicked() {
+                    out.push(Action::ShowSettings(Some(SettingsTab::Permissions)));
+                }
                 if let Some(note) = note.as_ref().filter(|_| inline) {
                     next_turn(ui, note);
-                }
-                if running
-                    && tool_button(
-                        ui,
-                        icons::CIRCLE_STOP,
-                        "중단",
-                        height,
-                        view.can_act(),
-                        p.icon_muted,
-                    )
-                    .clicked()
-                {
-                    state.refocus = !phone;
-                    out.request(Request::Interrupt {
-                        session_id: session.id.clone(),
-                    });
                 }
             });
         },
@@ -678,10 +759,7 @@ impl ModeWord {
             Mode::Tweak => ("tweak", p.tweak),
             Mode::Deck => ("deck", p.deck),
         };
-        let style = ultima_egui::tokens::TypeStyle {
-            weight: 600,
-            ..theme::text::BODY
-        };
+        let style = theme::text::BODY_STRONG;
         let note = match &session.mode.badge {
             ModeBadge::Applied | ModeBadge::AppliedAccumulated => None,
             ModeBadge::Pending => Some(("다음 턴부터", p.text_faint)),
@@ -780,6 +858,23 @@ fn tool_button(
     let size = if touch { 18.0 } else { icon::COMPONENT };
     paint_icon(ui, rect.center(), glyph_char, size, color);
     pointer(response, enabled).on_hover_text(label)
+}
+
+/// Stop: a filled red button with a white square, in the send button's place.
+fn stop_button(ui: &mut Ui, side: f32, enabled: bool) -> Response {
+    let p = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), clickable(enabled));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "중단"));
+    let fill = match (enabled, response.hovered()) {
+        (false, _) => ultima_egui::fade(p.danger, 0.4),
+        (true, true) => ultima_egui::fade(p.danger, 0.85),
+        (true, false) => p.danger,
+    };
+    ui.painter().rect_filled(rect, button_radius(side), fill);
+    let mark = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(side * 0.36));
+    ui.painter()
+        .rect_filled(mark, CornerRadius::same(2), Color32::WHITE);
+    pointer(response, enabled).on_hover_text("중단")
 }
 
 fn button_radius(side: f32) -> CornerRadius {
@@ -905,6 +1000,44 @@ fn note_width(ui: &Ui, note: &str) -> f32 {
 }
 
 /// "다음 턴부터 · 지금 High", in a right-to-left row.
+const ALLOW_WORDS: &str = "모두 허용";
+
+fn allow_width(ui: &Ui, words: bool) -> f32 {
+    if !words {
+        return icon::LG;
+    }
+    let galley = ui.painter().layout_no_wrap(
+        ALLOW_WORDS.to_owned(),
+        theme::font(theme::text::META),
+        Color32::PLACEHOLDER,
+    );
+    icon::LG + space::XS + galley.size().x
+}
+
+/// "모든 명령 자동 허용" is on: a faint shield, and a click opens its switch.
+fn allow_all_mark(ui: &mut Ui, words: bool, enabled: bool) -> Response {
+    let p = theme::palette(ui.ctx());
+    let height = theme::text::META.line_height;
+    let width = allow_width(ui, words);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), clickable(enabled));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "모든 명령 자동 허용 켜짐"));
+    let center = pos2(rect.left() + icon::LG / 2.0, rect.center().y);
+    paint_icon(ui, center, icons::SHIELD_ALERT, icon::LG, p.icon_muted);
+    if words {
+        let galley = ui.painter().layout_no_wrap(
+            ALLOW_WORDS.to_owned(),
+            theme::font(theme::text::META),
+            p.text_faint,
+        );
+        let at = pos2(
+            rect.left() + icon::LG + space::XS,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        ui.painter().galley(at, galley, Color32::PLACEHOLDER);
+    }
+    pointer(response, enabled).on_hover_text("모든 명령 자동 허용 켜짐 · 눌러서 설정 열기")
+}
+
 fn next_turn(ui: &mut Ui, note: &str) {
     let p = theme::palette(ui.ctx());
     ui.scope(|ui| {

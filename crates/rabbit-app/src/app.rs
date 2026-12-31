@@ -200,12 +200,18 @@ impl RabbitApp {
                     self.loading.clear();
                     // Whether remote access is on decides what `on_exit` does.
                     #[cfg(not(target_arch = "wasm32"))]
-                    self.send(Request::GetRemoteAccess { refresh: false });
+                    {
+                        self.send(Request::GetRemoteAccess { refresh: false });
+                        self.send(Request::GetAllowAll);
+                    }
                 }
                 Outcome::Replied { request, reply } => {
                     self.loaded(&request);
                     if matches!(request, Request::SetRemoteAccess { .. }) {
                         self.ui.views.settings.switched();
+                    }
+                    if matches!(request, Request::SetAllowAll { .. }) {
+                        self.ui.views.settings.allowed();
                     }
                     if let (
                         Request::SuggestFolders { query },
@@ -229,6 +235,7 @@ impl RabbitApp {
                         | Reply::TerminalAttached { .. }
                         | Reply::Terminals { .. }
                         | Reply::RemoteAccess { .. }
+                        | Reply::AllowAll { .. }
                         | Reply::PairingCreated { .. } => {}
                     }
                 }
@@ -238,6 +245,9 @@ impl RabbitApp {
                     }
                     if matches!(request, Some(Request::SetRemoteAccess { .. })) {
                         self.ui.views.settings.switched();
+                    }
+                    if matches!(request, Some(Request::SetAllowAll { .. })) {
+                        self.ui.views.settings.allowed();
                     }
                     if !request.is_some_and(|r| quiet(&r, error.code)) {
                         self.toasts.push(error.message);

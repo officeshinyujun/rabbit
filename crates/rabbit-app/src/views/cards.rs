@@ -40,6 +40,8 @@ const FIGMA_COMMAND: &str =
 pub struct CardsState {
     /// Answers being put together, per open question.
     answers: HashMap<PromptId, Vec<Draft>>,
+    /// The question shown, per open prompt with several: one at a time.
+    steps: HashMap<PromptId, usize>,
     /// `preview_url` of the newest mockup the skip row was set up for.
     review_round: String,
     /// The skip reason row is open.
@@ -732,6 +734,9 @@ pub fn question(
     let p = theme::palette(ui.ctx());
     let drafts = state.answers.entry(prompt_id.clone()).or_default();
     drafts.resize_with(questions.len(), Draft::default);
+    let last = questions.len().saturating_sub(1);
+    let step = state.steps.get(prompt_id).copied().unwrap_or(0).min(last);
+    let mut goto = step;
     ui.push_id(prompt_id, |ui| {
         card(ui, |ui| {
             ui.spacing_mut().item_spacing.y = space::MD;
@@ -746,8 +751,12 @@ pub fn question(
             );
             let mut entered = false;
             for (n, (q, draft)) in questions.iter().zip(drafts.iter_mut()).enumerate() {
-                if n > 0 {
-                    ui.add_space(space::XS);
+                if n != step {
+                    continue;
+                }
+                if questions.len() > 1 {
+                    let of = format!("질문 {} / {}", n + 1, questions.len());
+                    text(ui, &of, theme::text::META, p.text_muted);
                 }
                 ui.horizontal_wrapped(|ui| {
                     text(ui, &q.question, body(view), p.text);
@@ -799,14 +808,34 @@ pub fn question(
                 .zip(drafts.iter())
                 .map(|(q, d)| answer(q, d))
                 .collect();
-            let enabled = view.can_act() && answers.is_some();
+            // Next only needs this question answered; the last one sends all.
+            let here = answer(&questions[step], &drafts[step]).is_some();
+            let enabled = view.can_act() && if step < last { here } else { answers.is_some() };
             let width = is_phone(view).then(|| ui.available_width());
-            let check = Some(icons::CHECK);
-            let clicked =
-                button(ui, view, Kind::Primary, check, "답하기", width, enabled).clicked();
-            if (clicked || entered && enabled)
-                && let Some(answers) = answers
-            {
+            let mut go = false;
+            let mut back = false;
+            let row = |ui: &mut Ui| {
+                if step > 0 {
+                    back = button(ui, view, Kind::Soft, None, "이전", width, true).clicked();
+                }
+                let (lead, label) = if step < last {
+                    (None, "다음")
+                } else {
+                    (Some(icons::CHECK), "답하기")
+                };
+                go = button(ui, view, Kind::Primary, lead, label, width, enabled).clicked();
+            };
+            if is_phone(view) {
+                ui.vertical(row);
+            } else {
+                ui.horizontal(row);
+            }
+            go |= entered && enabled;
+            if back {
+                goto = step - 1;
+            } else if go && step < last {
+                goto = step + 1;
+            } else if go && let Some(answers) = answers {
                 out.request(Request::AnswerQuestion {
                     session_id: session.id.clone(),
                     prompt_id: prompt_id.clone(),
@@ -815,6 +844,7 @@ pub fn question(
             }
         });
     });
+    state.steps.insert(prompt_id.clone(), goto);
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,6 +1402,64 @@ mod tests {
                     text: None,
                 }],
             }]
+        );
+    }
+
+    fn two_questions() -> fixtures::Fixture {
+        let mut fixture = fixtures::session();
+        let timeline = fixture.store.timelines.get_mut(&"s-pay".into()).unwrap();
+        let mut item = timeline.items[0].clone();
+        item.id = "q".into();
+        let ask = |question: &str, labels: [&str; 2]| Question {
+            header: "h".into(),
+            question: question.into(),
+            options: labels
+                .map(|label| rabbit_protocol::QuestionOption {
+                    label: label.into(),
+                    description: String::new(),
+                })
+                .to_vec(),
+            multi_select: false,
+        };
+        item.body = ItemBody::Question {
+            prompt_id: "p-q".into(),
+            questions: vec![
+                ask("어디에 저장할까요?", ["SQLite", "파일"]),
+                ask("지울까요?", ["예", "아니오"]),
+            ],
+            answers: None,
+        };
+        *timeline = crate::state::Timeline::from_items(vec![item], false);
+        fixture
+    }
+
+    #[test]
+    fn several_questions_are_asked_one_at_a_time() {
+        // The second question is not there until the first is answered.
+        let mut h = click(two_questions(), "SQLite");
+        assert!(requests(std::mem::take(&mut h)).is_empty());
+        assert_eq!(
+            requests(click(two_questions(), "SQLite/다음/아니오/답하기")),
+            [Request::AnswerQuestion {
+                session_id: "s-pay".into(),
+                prompt_id: "p-q".into(),
+                answers: vec![
+                    Answer {
+                        selected: vec!["SQLite".into()],
+                        text: None
+                    },
+                    Answer {
+                        selected: vec!["아니오".into()],
+                        text: None
+                    },
+                ],
+            }]
+        );
+        // Back keeps the earlier choice.
+        assert_eq!(
+            requests(click(two_questions(), "파일/다음/이전/다음/예/답하기"))
+                .len(),
+            1
         );
     }
 }

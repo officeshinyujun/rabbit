@@ -353,10 +353,52 @@ fn stop_and_send_buttons() {
         h.state().requests(),
         [&Request::Interrupt { session_id: pay() }]
     );
+    // Stop takes the send button's place while the turn runs.
+    assert!(!has(&h, "보내기"));
+    edit(&mut h, |s| s.status = SessionStatus::Idle);
+    assert!(!has(&h, "중단"));
     write(&mut h, "hi");
     click(&mut h, "보내기");
     assert_eq!(h.state().requests()[1], &message("hi", None));
     assert!(focused(&h));
+}
+
+#[test]
+fn a_shield_shows_while_everything_is_allowed_and_opens_its_switch() {
+    let mut h = bench();
+    assert!(!has(&h, "모든 명령 자동 허용 켜짐"));
+    h.state_mut().store.allow_all = true;
+    h.run_steps(3);
+    click(&mut h, "모든 명령 자동 허용 켜짐");
+    assert!(h.state().log.iter().any(|a| matches!(
+        a,
+        Action::ShowSettings(Some(rabbit_app::ui_state::SettingsTab::Permissions))
+    )));
+}
+
+#[test]
+fn arrow_up_brings_back_sent_messages() {
+    let mut h = bench();
+    edit(&mut h, |s| s.status = SessionStatus::Idle);
+    for text in ["first", "second"] {
+        write(&mut h, text);
+        press(&mut h, Key::Enter);
+    }
+    assert_eq!(h.state().draft(), "");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().draft(), "second");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().draft(), "first");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().draft(), "first");
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(h.state().draft(), "second");
+    press(&mut h, Key::ArrowDown);
+    assert_eq!(h.state().draft(), "");
+    // Text being written keeps its arrows.
+    write(&mut h, "typing");
+    press(&mut h, Key::ArrowUp);
+    assert_eq!(h.state().draft(), "typing");
 }
 
 #[test]
@@ -462,6 +504,7 @@ fn sent_images<'a>(requests: &[&'a Request]) -> (&'a str, &'a [String]) {
 #[test]
 fn an_image_alone_can_be_sent_and_the_uploads_go_first() {
     let mut h = bench();
+    edit(&mut h, |s| s.status = SessionStatus::Idle);
     // Nothing to send yet.
     click(&mut h, "보내기");
     assert!(h.state().requests().is_empty());

@@ -67,6 +67,49 @@ async fn upgrade_is_guarded() {
 }
 
 #[tokio::test]
+async fn allow_all_answers_approvals_without_asking() {
+    let (world, claude) = fake_world();
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    assert_eq!(
+        client.request(Request::GetAllowAll).await.unwrap(),
+        Reply::AllowAll { enabled: false }
+    );
+    let (_, session) = client.new_session(&world.path("project"), "haiku").await;
+    let set = Request::SetAllowAll { enabled: true };
+    assert_eq!(
+        client.request(set).await.unwrap(),
+        Reply::AllowAll { enabled: true }
+    );
+
+    // The tool runs at once: no card waits for a click.
+    let from = client.events.len();
+    client.send_message(&session, "[tool] go").await;
+    assert_eq!(client.turn_end(from).await, TurnOutcome::Completed);
+    let items = client.timeline(&session).await;
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(&i.body, ItemBody::ToolCall { status: ToolStatus::Succeeded, .. }))
+    );
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(&i.body, ItemBody::ToolCall { status: ToolStatus::AwaitingApproval { .. }, .. }))
+    );
+    daemon.shutdown().await;
+
+    // It is kept across a restart.
+    let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();
+    let mut client = Client::open(&daemon, None).await;
+    assert_eq!(
+        client.request(Request::GetAllowAll).await.unwrap(),
+        Reply::AllowAll { enabled: true }
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn sessions_modes_approvals_and_restart() {
     let (world, claude) = fake_world();
     let daemon = Daemon::start(world.config(&claude, &[])).await.unwrap();

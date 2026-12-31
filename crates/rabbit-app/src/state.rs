@@ -158,6 +158,8 @@ pub struct Store {
     pub terminals: Terminals,
     /// `GetRemoteAccess` (no events: asked again while shown).
     pub remote: Option<RemoteAccess>,
+    /// `GetAllowAll`: Claude Code's tool approvals are answered with yes.
+    pub allow_all: bool,
     /// The pairing link this window made; a secret.
     pub pairing: Option<PairingLink>,
 }

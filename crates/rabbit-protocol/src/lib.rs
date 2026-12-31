@@ -293,6 +293,12 @@ pub enum Request {
     /// Turning it on runs `tailscale serve`; off undoes that and disconnects
     /// every paired device (they stay paired).
     SetRemoteAccess { enabled: bool },
+    /// Whether Claude Code's tool approvals are answered without asking.
+    GetAllowAll,
+    /// On: every tool call of Claude Code is allowed at once and no approval
+    /// card is shown (questions still wait for the user). Off by default and
+    /// kept across restarts.
+    SetAllowAll { enabled: bool },
     /// A new one-time pairing link; an earlier one stops working.
     CreatePairing,
     /// Make the open pairing link unusable.
@@ -308,6 +314,8 @@ impl Request {
             self,
             Self::GetRemoteAccess { .. }
                 | Self::SetRemoteAccess { .. }
+                | Self::GetAllowAll
+                | Self::SetAllowAll { .. }
                 | Self::CreatePairing
                 | Self::CancelPairing
                 | Self::RevokeDevice { .. }
@@ -368,6 +376,7 @@ pub enum Reply {
     },
     Terminals { terminals: Vec<TerminalInfo> },
     RemoteAccess { access: RemoteAccess },
+    AllowAll { enabled: bool },
     PairingCreated { pairing: PairingLink },
 }
 
