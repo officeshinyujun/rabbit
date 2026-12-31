@@ -10,6 +10,7 @@
 
 mod markdown;
 mod tools;
+mod working;
 
 use std::collections::HashMap;
 
@@ -18,11 +19,10 @@ use egui::{
     Align, Color32, Id, Label, Layout, Margin, Rect, ScrollArea, Sense, Ui, UiBuilder, pos2, vec2,
 };
 use rabbit_protocol::{
-    DesignPhase, ItemBody, ItemId, Mode, ModeApplication, SessionId, SessionSummary, SkillSupport,
-    TimelineItem, TurnOutcome,
+    DesignPhase, ItemBody, ItemId, Mode, ModeApplication, SessionId, SessionStatus, SessionSummary,
+    SkillSupport, TimelineItem, TurnOutcome,
 };
 use ultima_egui::icons;
-use ultima_egui::prelude::{Spinner, SpinnerSize};
 use ultima_egui::tokens::TypeStyle;
 
 use super::cards::{self, CardsState};
@@ -148,6 +148,7 @@ pub fn show(
         view,
         session,
         top: &top,
+        all: &timeline.items,
         cards: cards_state,
         out,
     };
@@ -276,6 +277,8 @@ enum Kind<'a> {
     Subagents(std::ops::Range<usize>),
     StageProblem,
     MockupReview,
+    /// What the running turn is doing, under everything else.
+    Working,
 }
 
 struct Entry<'a> {
@@ -294,7 +297,7 @@ fn entries<'a>(
     let mut in_turn = false;
     let mut push = |tag: u8, id: &str, kind: Kind<'a>| {
         let tool = matches!(kind, Kind::Tool(_));
-        let work = tool || matches!(kind, Kind::Subagents(_));
+        let work = tool || matches!(kind, Kind::Subagents(_) | Kind::Working);
         let gap = match entries.last() {
             None => 0.0,
             // Tool rows stack without space.
@@ -347,6 +350,9 @@ fn entries<'a>(
     }
     if session.design.phase == DesignPhase::AwaitingApproval {
         push(3, "", Kind::MockupReview);
+    }
+    if session.status == SessionStatus::Running {
+        push(4, "", Kind::Working);
     }
     entries
 }
@@ -403,6 +409,7 @@ fn estimate(entry: &Entry, screen: ScreenLayout, width: f32) -> f32 {
         Kind::Subagents(run) => 56.0 + layout::TOOL_ROW_H * run.len() as f32,
         Kind::StageProblem => 100.0,
         Kind::MockupReview => 360.0,
+        Kind::Working => working::HEIGHT,
     }
 }
 
@@ -410,6 +417,8 @@ struct Lane<'a, 'v> {
     view: &'a View<'v>,
     session: &'a SessionSummary,
     top: &'a [&'a TimelineItem],
+    /// Subagents' items too.
+    all: &'a [TimelineItem],
     cards: &'a mut CardsState,
     out: &'a mut Actions,
 }
@@ -433,6 +442,7 @@ impl Lane<'_, '_> {
             Kind::MockupReview => {
                 cards::mockup_review(ui, view, session, self.cards, self.out);
             }
+            Kind::Working => working::show(ui, view, self.all),
         }
     }
 }
@@ -610,10 +620,7 @@ fn reply(
     header: bool,
     out: &mut Actions,
 ) {
-    let ItemBody::AssistantText {
-        text: body,
-        streaming,
-    } = &item.body
+    let ItemBody::AssistantText { text: body, .. } = &item.body
     else {
         return;
     };
@@ -631,9 +638,6 @@ fn reply(
             });
         }
         if body.is_empty() {
-            if *streaming {
-                ui.add(Spinner::new().size(SpinnerSize::Sm));
-            }
             return;
         }
         let phone = view.layout == ScreenLayout::Phone;

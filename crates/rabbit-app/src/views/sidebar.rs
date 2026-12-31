@@ -14,7 +14,7 @@ use rabbit_protocol::{
     Request, SessionId, SessionStatus, SessionSummary,
 };
 use ultima_egui::icons;
-use ultima_egui::prelude::{Button, MenuItem, Size};
+use ultima_egui::prelude::{Button, MenuItem, Size, Spinner, SpinnerSize};
 use ultima_egui::tokens::TypeStyle;
 
 use super::add_project::{self, Browse};
@@ -408,9 +408,13 @@ fn list(ui: &mut Ui, view: &View, state: &mut SidebarState, row_h: f32, out: &mu
             let selected =
                 view.nav.settings.is_none() && view.nav.selected.as_ref() == Some(&session.id);
             let (meta, accent) = meta(view, session);
-            let row_spec = Row::new(&session.title, row_h)
+            let mut row_spec = Row::new(&session.title, row_h)
                 .meta(&meta, accent)
                 .selected(selected);
+            // A spinner says "running" better than a word that stands still.
+            if session.status == SessionStatus::Running && !accent {
+                row_spec = row_spec.working();
+            }
             let response = row(ui, row_spec);
             if response.clicked() {
                 state.opening = None;
@@ -624,6 +628,8 @@ pub(super) struct Row<'a> {
     height: f32,
     /// Leading glyph column; `Some(None)` keeps the column empty.
     icon: Option<Option<char>>,
+    /// A spinner leads and the meta is only spoken.
+    working: bool,
 }
 
 impl<'a> Row<'a> {
@@ -636,7 +642,13 @@ impl<'a> Row<'a> {
             enabled: true,
             height,
             icon: None,
+            working: false,
         }
+    }
+
+    fn working(mut self) -> Self {
+        self.working = true;
+        self
     }
 
     pub(super) fn meta(mut self, meta: &'a str, accent: bool) -> Self {
@@ -700,6 +712,13 @@ pub(super) fn row(ui: &mut Ui, spec: Row<'_>) -> Response {
     let y = rect.center().y;
     let mut x = rect.left() + space::MD;
     let right = rect.right() - space::MD;
+    if spec.working {
+        let at = Rect::from_center_size(pos2(x + icon::LG / 2.0, y), egui::Vec2::splat(16.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(at));
+        child.add(Spinner::new().size(SpinnerSize::Sm));
+        x += icon::LG + space::SM;
+    }
+    let painter = ui.painter();
     if let Some(glyph) = spec.icon {
         if let Some(glyph) = glyph {
             painter.text(
@@ -718,7 +737,7 @@ pub(super) fn row(ui: &mut Ui, spec: Row<'_>) -> Response {
         (false, false) => p.text_faint,
     };
     // The meta keeps its place; a long title is cut with "…".
-    let meta = (!spec.meta.is_empty()).then(|| {
+    let meta = (!spec.meta.is_empty() && !spec.working).then(|| {
         galley(
             ui,
             spec.meta,
