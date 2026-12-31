@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Third-party source, not ours to lint or test.
+exclude = ["vendor"]
+
+# Dependencies optimised so the dev build (./dev.sh) stays smooth to use;
+# workspace crates keep fast, incremental debug builds.
+[profile.dev.package."*"]
+opt-level = 2
+
+# The web client's build (web/build.sh): small, since a phone downloads it.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[patch.crates-io]
+# 0.26.0 with its pty modules left out of wasm32 (vendor/README.md).
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
